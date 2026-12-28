@@ -3521,8 +3521,10 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                     log::error!("the GPU could not write back a buffer, {error}");
                 }
             }
+            // a texture without smaller levels can be a run of tiles of a buffer drawn, see Hardware::tile_source
+            let single = range.is_some_and(|(_, _, levels)| levels <= 1);
             *drawn = drawn_texture(registers, memory, unit)
-                .filter(|texture| hardware.holds(texture) || hardware.holds_unchanged(memory, texture));
+                .filter(|texture| hardware.holds_now(memory, texture) || hardware.holds_unchanged(memory, texture) || (single && hardware.holds_tiles(texture)));
             if let Some(texture) = drawn {
                 past[unit] = !hardware.covers(texture);
                 continue;
@@ -5228,6 +5230,134 @@ mod tests {
         assert!(rest.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [255, 0, 0, 255]), "the rows it drew stay red");
     }
 
+    /// The rows that a wide buffer drew move on the GPU to a narrower buffer drawn over the same memory, as whole rows of tiles, without guest memory getting them first.
+    /// What the narrow buffer does not draw over shows what the wide one drew, and the wide buffer keeps the rows past it.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_narrower_buffer_over_drawn_rows_takes_them_on_the_gpu() {
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let (reshapes, _) = hardware.reshapes();
+        let mut wide = target_registers();
+        sized(&mut wide, 16, 16);
+        let mut narrow = target_registers();
+        sized(&mut narrow, 8, 16);
+        // the window's top half, the first rows of memory
+        narrow[REG_VIEWPORT_XY] = 8 << 16;
+        narrow[REG_VIEWPORT_HEIGHT] = float24(4.0);
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        rasterize_shaded(&wide, &mut memory, &mut resources, &cover(-0.5, RED));
+        rasterize_shaded(&narrow, &mut memory, &mut resources, &cover(-0.5, GREEN));
+        let mut drawn = [0u8; 1024];
+        if reshapes {
+            memory.read(COLOR, &mut drawn);
+            assert_eq!(drawn, [0; 1024], "nothing came down to memory on the way");
+        }
+        resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+        memory.read(COLOR, &mut drawn);
+        let colors: Vec<[u8; 4]> = drawn.as_chunks::<4>().0.iter().map(|p| ColorFormat::Rgba8.decode(p)).collect();
+        // the narrow buffer's first row of tiles, its own drawing
+        assert!(colors[..64].iter().all(|&p| p == [0, 255, 0, 255]), "{:?}", colors[0]);
+        // its second, the second tile of the wide buffer's first row, and the wide buffer's second row of tiles
+        assert!(colors[64..].iter().all(|&p| p == [255, 0, 0, 255]), "{:?}", colors[64]);
+    }
+
+    /// A depth buffer over a color buffer that the GPU drew is made out of the color's bytes on the GPU, as memory would hold them, without guest memory getting them first.
+    /// The color buffer's rows past the depth buffer go to a buffer of their own, so memory gets all of the drawing in the end.
+    /// The depth buffer takes 3 bytes a sample, so its samples straddle the color's pixels.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_depth_buffer_over_a_drawn_color_buffer_is_made_from_its_bytes() {
+        const TARGET: u32 = 0x8000;
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let (_, recasts) = hardware.reshapes();
+        // a color buffer of 16 by 16, red in its first rows of memory and green in the rest
+        let mut top = target_registers();
+        sized(&mut top, 16, 16);
+        top[REG_VIEWPORT_XY] = 8 << 16;
+        top[REG_VIEWPORT_HEIGHT] = float24(4.0);
+        let mut bottom = target_registers();
+        sized(&mut bottom, 16, 16);
+        bottom[REG_VIEWPORT_HEIGHT] = float24(4.0);
+        // then a draw elsewhere with a D24 depth buffer over it, tested always and not written
+        let mut depth = target_registers();
+        sized(&mut depth, 16, 16);
+        depth[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
+        depth[REG_DEPTH_BUFFER_ADDRESS] = COLOR >> 3;
+        depth[REG_DEPTH_BUFFER_FORMAT] = 2;
+        depth[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4;
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        rasterize_shaded(&top, &mut memory, &mut resources, &cover(-0.5, RED));
+        rasterize_shaded(&bottom, &mut memory, &mut resources, &cover(-0.5, GREEN));
+        rasterize_shaded(&depth, &mut memory, &mut resources, &cover(-0.5, BLUE));
+        let mut drawn = [0u8; 1024];
+        if recasts {
+            memory.read(COLOR, &mut drawn);
+            assert_eq!(drawn, [0; 1024], "nothing came down to memory on the way");
+        }
+        resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+        memory.read(COLOR, &mut drawn);
+        let colors: Vec<[u8; 4]> = drawn.as_chunks::<4>().0.iter().map(|p| ColorFormat::Rgba8.decode(p)).collect();
+        assert!(colors[..128].iter().all(|&p| p == [255, 0, 0, 255]), "{:?}", colors[0]);
+        assert!(colors[128..].iter().all(|&p| p == [0, 255, 0, 255]), "{:?}", colors[128]);
+        let mut target = [0u8; 4];
+        memory.read(TARGET, &mut target);
+        assert_eq!(ColorFormat::Rgba8.decode(&target), [0, 0, 255, 255], "the draw with the depth buffer went on");
+    }
+
+    /// A color buffer over a depth buffer that the GPU drew is made out of the depth's bytes on the GPU, and the depth's bytes past it go to plain rows of their own.
+    /// A draw with the depth buffer again takes both back, one after the other, and memory gets what the depth buffer drew and what the color buffer drew over it, as it would writing each back in turn.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_color_buffer_over_a_drawn_depth_buffer_is_made_from_its_bytes_and_back() {
+        const TARGET: u32 = 0x8000;
+        let mut depth = target_registers();
+        sized(&mut depth, 16, 16);
+        depth[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
+        depth[REG_DEPTH_BUFFER_ADDRESS] = COLOR >> 3;
+        depth[REG_DEPTH_BUFFER_FORMAT] = 2;
+        depth[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+        depth[REG_DEPTHMAP_ENABLE] = 1;
+        // tested always and written, then tested always and not written
+        let mut writes = depth.clone();
+        writes[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4 | 1 << 12;
+        depth[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4;
+        // a color buffer of 8 by 16 over the first 512 of the depth buffer's 768 bytes, green in its first rows of memory
+        let mut narrow = target_registers();
+        sized(&mut narrow, 8, 16);
+        narrow[REG_VIEWPORT_XY] = 8 << 16;
+        narrow[REG_VIEWPORT_HEIGHT] = float24(4.0);
+        // the depth buffer's bytes as memory gets them, from a run with it alone
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let mut alone = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        rasterize_shaded(&writes, &mut alone, &mut resources, &cover(-0.3, RED));
+        resources.hardware.as_mut().unwrap().flush(&mut alone).unwrap();
+        let mut expected = [0u8; 768];
+        alone.read(COLOR, &mut expected);
+        assert!(expected.iter().any(|&b| b != 0), "the depth buffer holds something");
+
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let (_, recasts) = hardware.reshapes();
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        rasterize_shaded(&writes, &mut memory, &mut resources, &cover(-0.3, RED));
+        rasterize_shaded(&narrow, &mut memory, &mut resources, &cover(-0.5, GREEN));
+        rasterize_shaded(&depth, &mut memory, &mut resources, &cover(-0.3, BLUE));
+        let mut drawn = [0u8; 768];
+        if recasts {
+            memory.read(COLOR, &mut drawn);
+            assert_eq!(drawn, [0; 768], "nothing came down to memory on the way");
+        }
+        resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+        memory.read(COLOR, &mut drawn);
+        let mut green = [0u8; 4];
+        ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
+        assert!(drawn[..256].chunks(4).all(|p| p == green), "{:?}", &drawn[..4]);
+        assert_eq!(drawn[256..], expected[256..], "the depth buffer's bytes past what the color buffer drew");
+    }
+
     /// a fill over the first rows of a buffer the GPU drew leaves only the
     /// rest of the drawing to come down, so a buffer of another shape over
     /// the filled rows does not have it written back first.
@@ -6697,6 +6827,70 @@ mod tests {
         assert!(results[0] == results[1], "reading {}", if depth { "depth" } else { "colors" });
         let colors: std::collections::HashSet<&[u8]> = results[0].chunks(4).collect();
         assert!(colors.len() > 8, "only {} colors", colors.len());
+    }
+
+    /// A texture narrower than a buffer the GPU drew, which is a run of its tiles starting partway along a row of them, is copied on the GPU, and samples as it would from memory.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_texture_of_tiles_of_a_drawn_buffer_samples_like_memory() {
+        let (Ok(first), Ok(second)) = (hardware::Hardware::new(), hardware::Hardware::new()) else { return };
+        const SIZE: u32 = 32;
+        const TARGET: u32 = 0x10_0000;
+        // 16 by 16 from the sixth tile on, the last three tiles of the first row of tiles and the first of the next, then the same of the rows after
+        const OFFSET: u32 = 5 * 64 * 4;
+        let mut drawing = target_registers();
+        sized(&mut drawing, SIZE, SIZE);
+        let mut sampling = target_registers();
+        sampling[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
+        sized(&mut sampling, 16, 16);
+        sampling[REG_TEXTURE_CONFIG] = 1;
+        sampling[REG_TEXTURE0_DIMENSIONS] = 16 | (16 << 16);
+        sampling[REG_TEXTURE0_ADDRESS] = (COLOR + OFFSET) >> 3;
+        sampling[0x0C0] = 0x3 | (0x3 << 16);
+        for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            sampling[stage] = 0xF | (0xF << 16);
+        }
+        let mut seed = 9u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let triangles: Vec<Vec<Vertex>> = (0..30)
+            .map(|_| {
+                let color = [random(), random(), random(), random()];
+                (0..3)
+                    .map(|_| Vertex { clip: [random() * 2.0 - 1.0, random() * 2.0 - 1.0, -0.5, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
+                    .collect()
+            })
+            .collect();
+        let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0, 0.0], [-1.0, 3.0, 0.0, 2.0]]
+            .into_iter()
+            .map(|[x, y, u, v]| Vertex { clip: [x, y, -0.5, 1.0], color: [1.0; 4], texcoords: [[u, v], [0.0; 2], [0.0; 2]], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
+            .collect();
+        let mut results = Vec::new();
+        for (hardware, back_first) in [(first, false), (second, true)] {
+            let (reshapes, _) = hardware.reshapes();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut memory = ConsoleMemory::default();
+            for triangle in &triangles {
+                rasterize_shaded(&drawing, &mut memory, &mut resources, triangle);
+            }
+            let hardware = resources.hardware.as_mut().unwrap();
+            if back_first {
+                hardware.flush(&mut memory).unwrap();
+            } else if reshapes {
+                let texture = DrawnTexture { addr: COLOR + OFFSET, width: 16, height: 16, format: ColorFormat::Rgba8 };
+                assert!(hardware.holds_tiles(&texture), "the texture comes from the tiles on the GPU");
+            }
+            rasterize_shaded(&sampling, &mut memory, &mut resources, &quad);
+            resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+            let mut sampled = vec![0u8; 16 * 16 * 4];
+            memory.read(TARGET, &mut sampled);
+            results.push(sampled);
+        }
+        assert!(results[0] == results[1], "the copy on the GPU samples as memory does");
+        let colors: std::collections::HashSet<&[u8]> = results[0].chunks(4).collect();
+        assert!(colors.len() > 4, "only {} colors", colors.len());
     }
 
     /// a display transfer out of a buffer drawn on the GPU leaves the same

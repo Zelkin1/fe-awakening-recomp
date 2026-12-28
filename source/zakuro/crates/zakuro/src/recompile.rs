@@ -51,7 +51,7 @@ impl ModStep {
 }
 
 /// Every mod step that the launcher can install.
-pub const MOD_STEPS: &[ModStep] = &[crate::feet::STEP, crate::hdtext::STEP];
+pub const MOD_STEPS: &[ModStep] = &[crate::hdtext::STEP];
 
 
 impl ModStep {

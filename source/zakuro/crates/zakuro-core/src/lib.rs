@@ -4,7 +4,6 @@
 pub mod camera;
 pub mod cheats;
 pub mod enhancements;
-pub mod feet;
 pub mod game_ui;
 pub mod cro;
 pub mod download_play;
@@ -89,6 +88,8 @@ pub struct Config {
     pub bloom: bool,
     /// How many samples anisotropic filtering takes on the GPU of the host, 1 for none.
     pub anisotropy: u32,
+    /// Have the CPU's reads of what the GPU of the host drew take what it drew a frame before, rather than wait for the GPU, see Gpu::set_late_reads.
+    pub late_reads: bool,
     /// the console owner's name, up to ten characters, which titles show
     /// and local wireless tells others.
     pub username: String,
@@ -131,6 +132,7 @@ impl Default for Config {
             interpolate: false,
             bloom: true,
             anisotropy: 1,
+            late_reads: false,
             username: "Zakuro".into(),
             console_id: 0x5A4B_0000_0000_0001,
             dlp_child: None,
@@ -265,6 +267,8 @@ pub struct System {
     pub profile: Option<BTreeMap<(ThreadId, u32), u64>>,
     /// steps since the profiler last looked.
     profile_skip: u32,
+    /// the thread and the place of the step the profiler last looked at, and the instructions run before it, which the step's instructions weigh once it is over.
+    profile_pending: Option<(ThreadId, u32, u64)>,
 
     /// loops that change nothing, which the interpreter skips past.
     pub idle: idle::IdleLoops,
@@ -294,6 +298,9 @@ pub const AUDIO_SAMPLE_RATE: f64 = kernel::thread::CPU_CLOCK_HZ as f64 / 8192.0;
 
 /// how often the scheduler is forced to run even if no thread yields.
 pub const PREEMPT_INTERVAL: u64 = 8192;
+
+/// how far a run of recompiled code can go past its budget to finish a block that does not fit in it, see System::run_recompiled.
+const MOST_PAST_THE_BUDGET: u64 = 1 << 14;
 
 /// how many instruction addresses are kept for fault reports.
 const HISTORY_LENGTH: usize = 64;
@@ -352,6 +359,7 @@ impl System {
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
             profile_skip: 0,
+            profile_pending: None,
             idle,
             recompiled: None,
             hints: None,
@@ -638,7 +646,16 @@ impl System {
         let linear_base = self.kernel.linear_base;
         // SAFETY: as in step, until the run is over
         unsafe { self.memory.set_gpu_sync(memory::GpuSync { gpu, linear_base, sync: sync_for_cpu, sync_write: sync_for_cpu_write }) };
-        let (ran, stop) = library.run(&mut self.cpu, &mut self.memory, budget);
+        let (mut ran, mut stop) = library.run(&mut self.cpu, &mut self.memory, budget);
+        // A block that does not fit in what is left of the budget runs whole, a little past where the scheduler wanted to look.
+        // Otherwise the interpreter runs it, up to the next place the code can be entered.
+        // The unrolled code of video decoders has blocks of hundreds of instructions, and Fire Emblem Echoes ran one of 824 in the interpreter about 50 times a frame in its cutscenes.
+        // The budget doubles until the block fits, so the run goes past the limit by less than the block.
+        let mut more = budget;
+        while ran == 0 && matches!(stop, recompiled::Stop::Left) && more < MOST_PAST_THE_BUDGET {
+            more = (more * 2).max(64);
+            (ran, stop) = library.run(&mut self.cpu, &mut self.memory, more);
+        }
         self.memory.clear_gpu_sync();
         self.recompiled_instructions += ran;
         if event.is_some_and(|tick| self.cpu.cycles >= tick) {
@@ -711,18 +728,24 @@ impl System {
     }
 
     fn sample(&mut self) {
+        // a step of the interpreter runs one instruction and a step of the
+        // recompiled code runs many, so a sample weighs the instructions its
+        // step ran, counted once the next step starts, and the profile tells
+        // where the instructions go rather than where the steps go
+        let ran = self.interpreted_instructions + self.recompiled_instructions;
+        if let Some((id, pc, before)) = self.profile_pending.take() {
+            if let Some(profile) = &mut self.profile {
+                *profile.entry((id, pc)).or_insert(0) += ran.saturating_sub(before).max(1);
+            }
+        }
         // one step in so many, a prime so it does not beat in step with a
         // loop, keeps a profile from slowing the run down
         self.profile_skip = self.profile_skip.wrapping_add(1);
         if !self.profile_skip.is_multiple_of(61) {
             return;
         }
-        let Some(id) = self.kernel.current_thread else {
-            return;
-        };
-        let pc = self.cpu.regs[15];
-        if let Some(profile) = &mut self.profile {
-            *profile.entry((id, pc)).or_insert(0) += 1;
+        if let Some(id) = self.kernel.current_thread {
+            self.profile_pending = Some((id, self.cpu.regs[15], ran));
         }
     }
 

@@ -8,7 +8,6 @@ mod camera;
 mod cli;
 mod console;
 mod downloads;
-mod feet;
 mod gamepad;
 mod gui;
 mod hdtext;
@@ -391,6 +390,32 @@ struct Running {
     fps: f32,
     /// The pictures per second that come from the game and the pictures per second that are interpolated.
     shown: (f32, f32),
+    /// When the profile last went to the log, with --profile.
+    profile_logged: Instant,
+    /// The counts of the system at the last report of the profile, which the next report counts from.
+    profile_counts: ProfileCounts,
+}
+
+/// What the system had done at one report of the profile.
+#[derive(Clone, Copy, Default)]
+struct ProfileCounts {
+    frames: u64,
+    draws: u64,
+    interpreted: u64,
+    recompiled: u64,
+    gpu_busy: Duration,
+}
+
+impl ProfileCounts {
+    fn of(system: &System) -> ProfileCounts {
+        ProfileCounts {
+            frames: system.frames,
+            draws: system.gpu.draw_calls,
+            interpreted: system.interpreted_instructions,
+            recompiled: system.recompiled_instructions,
+            gpu_busy: system.gpu.busy,
+        }
+    }
 }
 
 impl Running {
@@ -407,6 +432,8 @@ impl Running {
             counting_since: Instant::now(),
             fps: 0.0,
             shown: (0.0, 0.0),
+            profile_logged: Instant::now(),
+            profile_counts: ProfileCounts::default(),
         }
     }
 
@@ -423,6 +450,42 @@ impl Running {
             self.frames = 0;
             self.counting_since = Instant::now();
         }
+        self.log_profile();
+    }
+
+    /// With --profile, writes to the log every ten seconds how fast the game ran, what the system did, the threads it ran and its hottest code.
+    /// The samples start again after each report, so that each report tells the part of the game played since the one before.
+    fn log_profile(&mut self) {
+        const EVERY: Duration = Duration::from_secs(10);
+        if self.system.profile.is_none() || self.profile_logged.elapsed() < EVERY {
+            return;
+        }
+        let seconds = self.profile_logged.elapsed().as_secs_f64();
+        self.profile_logged = Instant::now();
+        let (now, then) = (ProfileCounts::of(&self.system), self.profile_counts);
+        self.profile_counts = now;
+        let frames = now.frames - then.frames;
+        let pictures = self.system.pictures().from_game;
+        log::info!("profile: {:.1} fps, {:.1} pictures a second from the game, {}", self.fps, self.shown.0, self.system.status_line());
+        log::info!(
+            "profile: in {seconds:.1}s, {frames} console frames ({:.1} a second), {} draws ({} a console frame), {:.0} million instructions ({:.2}% interpreted), the GPU busy {:.1}s, {} pictures from the game in all",
+            frames as f64 / seconds,
+            now.draws - then.draws,
+            (now.draws - then.draws) / frames.max(1),
+            (now.interpreted + now.recompiled - then.interpreted - then.recompiled) as f64 / 1e6,
+            (now.interpreted - then.interpreted) as f64 * 100.0 / (now.interpreted + now.recompiled - then.interpreted - then.recompiled).max(1) as f64,
+            (now.gpu_busy - then.gpu_busy).as_secs_f64(),
+            pictures,
+        );
+        let threads = self.system.profiled_threads();
+        let samples = threads.iter().map(|(_, hits)| hits).sum::<u64>().max(1);
+        let share = |hits: u64| hits as f64 * 100.0 / samples as f64;
+        let threads: Vec<String> = threads.iter().map(|(thread, hits)| format!("{thread} {:.0}%", share(*hits))).collect();
+        log::info!("profile: threads {}", threads.join(", "));
+        for (thread, pc, hits) in self.system.hot_spots(12) {
+            log::info!("profile:   hot {thread:<8} 0x{pc:08X} {:.1}%", share(hits));
+        }
+        self.system.enable_profiler();
     }
 }
 
@@ -741,6 +804,8 @@ impl App {
             bloom: self.settings.bloom || self.settings.original,
             // Original mode filters textures as the console does, without anisotropy.
             anisotropy: if self.settings.original { 1 } else { self.settings.anisotropy },
+            // Original mode waits for the GPU, as the console does.
+            late_reads: self.settings.late_reads && !self.settings.original,
             enhancements: self
                 .settings
                 .enhancements
@@ -1095,6 +1160,11 @@ impl App {
             if game.system.gpu.blooms() != bloom {
                 game.system.gpu.set_bloom(bloom);
                 log::info!("bloom {}", if bloom { "on" } else { "off" });
+            }
+            let late_reads = self.settings.late_reads && !self.settings.original;
+            if game.system.gpu.draws_on_gpu() && game.system.gpu.late_reads() != late_reads {
+                game.system.gpu.set_late_reads(late_reads);
+                log::info!("the CPU reads what the GPU drew {}", if late_reads { "a frame late" } else { "at once" });
             }
             let anisotropy = if self.settings.original { 1 } else { self.settings.anisotropy };
             if game.system.gpu.draws_on_gpu() && game.system.config.anisotropy != anisotropy {

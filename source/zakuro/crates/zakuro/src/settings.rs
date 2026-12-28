@@ -189,8 +189,8 @@ pub enum Language {
 }
 
 impl Language {
-    /// The languages of the European release of Fire Emblem Awakening, the ones the settings offer.
-    pub const IN_THE_GAME: [Language; 5] = [Language::English, Language::French, Language::German, Language::Italian, Language::Spanish];
+    /// The languages of the European release of Fire Emblem Echoes: Shadows of Valentia, the ones the settings offer.
+    pub const IN_THE_GAME: [Language; 6] = [Language::English, Language::French, Language::German, Language::Italian, Language::Spanish, Language::Dutch];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -445,6 +445,8 @@ pub struct Settings {
     pub bloom: bool,
     /// How many samples anisotropic filtering takes on textures seen at an angle, 1 for none.
     pub anisotropy: u32,
+    /// Have the game read what the GPU drew a frame late rather than wait for the GPU, which keeps games that read their frames back for effects at full speed.
+    pub late_reads: bool,
     /// run a game's recompiled code when it has some, rather than
     /// interpreting everything.
     pub recompiled: bool,
@@ -624,6 +626,7 @@ impl Default for Settings {
             frame_interpolation: false,
             bloom: true,
             anisotropy: 1,
+            late_reads: true,
             recompiled: true,
             scale: 2,
             layout: Screens::Stacked,

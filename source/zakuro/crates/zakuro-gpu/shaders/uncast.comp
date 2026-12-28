@@ -1,0 +1,99 @@
+#version 450
+
+// An RGBA8 color buffer made out of a depth buffer that the GPU drew over some of the same memory, as the bytes of memory would read.
+// It is the other way from recast.comp, and Fire Emblem Echoes needs both every frame of its cutscenes.
+// The color buffer is tiled as the PICA draws, or in plain rows, which holds any run of bytes.
+// The depth comes as a word for each sample, 24 bits of depth, in the rows of its image, top first, at the scale it was drawn at, for the rows that the color needs, then its stencil as bytes, four to a word.
+// The color comes the same way, as it was before, for the rows of its image that change, RGBA8 words.
+// The bytes of the color buffer that the depth buffer drew take the depth's bytes, and the rest keep what the color buffer had.
+// The compiler of the runtime, naga, takes this source, so it keeps to what naga reads.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Words {
+    uint words[];
+};
+
+layout(push_constant) uniform Uncast {
+    // The sizes of the two buffers at the resolution of the console.
+    int color_width;
+    int color_height;
+    int depth_width;
+    int depth_height;
+    // How many times the resolution of the console the images are.
+    int scale;
+    // The bytes of a sample of depth, 3 for D24 or 4 for D24S8.
+    int depth_bytes;
+    // How many bytes into the memory of the color buffer the depth buffer starts, which can be before it.
+    int depth_at;
+    // The bytes of the color buffer, from its start, that take the depth's bytes.
+    int moved_start;
+    int moved_end;
+    // Whether the color buffer is in plain rows rather than tiled.
+    int linear;
+    // Where the words of color, of depth and of stencil start in the buffer.
+    int colors_at;
+    int depths_at;
+    int stencils_at;
+    // The first row of the color image that changes and how many do, and the first row of the depth image in the buffer, at the scale.
+    int first_row;
+    int rows;
+    int depth_first_row;
+} r;
+
+// The pixel of an 8x8 tile at x and y, as the PICA orders them.
+uint morton(uint x, uint y) {
+    return (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
+}
+
+// The byte of memory of the depth buffer at an offset from its start, out of the sample of its image that sits where (sx, sy) does in the scaled pixel.
+uint depth_byte(uint at, uint sx, uint sy) {
+    uint bytes = uint(r.depth_bytes);
+    uint sample_index = at / bytes;
+    uint lane = at % bytes;
+    uint tile = sample_index >> 6u;
+    uint inside = sample_index & 63u;
+    uint tx = (inside & 1u) | ((inside >> 1u) & 2u) | ((inside >> 2u) & 4u);
+    uint ty = ((inside >> 1u) & 1u) | ((inside >> 2u) & 2u) | ((inside >> 3u) & 4u);
+    uint across = uint(r.depth_width) / 8u;
+    uint x = (tile % across) * 8u + tx;
+    uint y = (tile / across) * 8u + ty;
+    uint s = uint(r.scale);
+    uint width = uint(r.depth_width) * s;
+    // The rows of the image run the other way from memory.
+    uint column = x * s + sx;
+    uint row = (uint(r.depth_height) - 1u - y) * s + sy - uint(r.depth_first_row);
+    uint index = row * width + column;
+    if (lane < 3u) {
+        return (words[uint(r.depths_at) + index] >> (lane * 8u)) & 255u;
+    }
+    return (words[uint(r.stencils_at) + index / 4u] >> ((index % 4u) * 8u)) & 255u;
+}
+
+void main() {
+    uint s = uint(r.scale);
+    uint width = uint(r.color_width) * s;
+    uint column = gl_GlobalInvocationID.x;
+    uint line = gl_GlobalInvocationID.y;
+    if (column >= width || line >= uint(r.rows)) {
+        return;
+    }
+    uint row = uint(r.first_row) + line;
+    uint x = column / s;
+    uint sx = column % s;
+    // The image's row counts from the top of the image, the last row of memory.
+    uint y = uint(r.color_height) - 1u - row / s;
+    uint sy = row % s;
+    uint pixel = r.linear != 0 ? y * uint(r.color_width) + x : ((y / 8u) * (uint(r.color_width) / 8u) + x / 8u) * 64u + morton(x & 7u, y & 7u);
+    uint at = pixel * 4u;
+    uint index = uint(r.colors_at) + line * width + column;
+    uint word = words[index];
+    for (uint k = 0u; k < 4u; k++) {
+        int offset = int(at + k);
+        if (offset >= r.moved_start && offset < r.moved_end) {
+            // memory holds alpha, blue, green and red, the image red, green, blue and alpha from its lowest byte
+            uint shift = (3u - k) * 8u;
+            word = (word & ~(255u << shift)) | (depth_byte(uint(offset - r.depth_at), sx, sy) << shift);
+        }
+    }
+    words[index] = word;
+}

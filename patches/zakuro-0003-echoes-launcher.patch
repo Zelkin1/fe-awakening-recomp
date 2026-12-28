@@ -1,0 +1,92 @@
+diff --git a/crates/zakuro-core/src/game_ui.rs b/crates/zakuro-core/src/game_ui.rs
+index 290c2c4..f5b5012 100644
+--- a/crates/zakuro-core/src/game_ui.rs
++++ b/crates/zakuro-core/src/game_ui.rs
+@@ -12,6 +12,10 @@ use crate::scenes::{BATTLE, BRIEF_FORECAST, EXP, FORECAST, LEFT_BANNER, ON_UNIT,
+ /// The program id of Fire Emblem Awakening.
+ pub const FIRE_EMBLEM_AWAKENING: u64 = 0x0004_0000_0009_F100;
+ 
++/// The program id of the European release of Fire Emblem Echoes: Shadows of Valentia.
++/// It has no description of its screens yet, so the features that follow the screens stay off for it.
++pub const FIRE_EMBLEM_ECHOES: u64 = 0x0004_0000_001B_4100;
++
+ /// The markers and the pieces of the screens of one game.
+ pub struct GameUi {
+     /// The draws of the game to watch for.
+diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
+index 1d25fd9..7e00454 100644
+--- a/crates/zakuro/src/menus.rs
++++ b/crates/zakuro/src/menus.rs
+@@ -1142,7 +1142,7 @@ fn system_tab(ui: &mut egui::Ui, settings: &mut Settings, actions: &mut Vec<Acti
+             };
+         });
+     });
+-    theme::hint(ui, "Game is the file of Fire Emblem Awakening (.3ds or .cci). DLC is the DLC file of the game (.cia), if you have one. The game uses the DLC from the next time that it starts.");
++    theme::hint(ui, "Game is the file of Fire Emblem Echoes: Shadows of Valentia (.3ds or .cci). DLC is the DLC file of the game (.cia), if you have one. The game uses the DLC from the next time that it starts.");
+     ui.add_space(8.0);
+     theme::commands(ui, |ui| {
+         theme::row(ui, |ui| {
+@@ -1152,7 +1152,7 @@ fn system_tab(ui: &mut egui::Ui, settings: &mut Settings, actions: &mut Vec<Acti
+                 }
+             })
+             .response
+-            .on_hover_text("This is the system language of the console. Fire Emblem Awakening shows its text in this language.");
++            .on_hover_text("This is the system language of the console. Fire Emblem Echoes shows its text in this language.");
+         });
+         theme::row(ui, |ui| {
+             ui.checkbox(&mut settings.show_console, "Show the console")
+@@ -1251,7 +1251,7 @@ fn graphics_tab(ui: &mut egui::Ui, settings: &mut Settings) {
+         });
+         theme::row(ui, |ui| {
+             ui.add_enabled(free, egui::Checkbox::new(&mut settings.texture_packs, "Texture packs"))
+-                .on_hover_text("Uses a texture pack made for Fire Emblem Awakening on Citra or Azahar. Put the pack in the textures folder inside the mods folder of the game.");
++                .on_hover_text("Uses a texture pack made for the game on Citra or Azahar. Put the pack in the textures folder inside the mods folder of the game.");
+         });
+         theme::row(ui, |ui| {
+             ui.add_enabled_ui(free, |ui| {
+diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
+index 740e505..46326f8 100644
+--- a/crates/zakuro/src/settings.rs
++++ b/crates/zakuro/src/settings.rs
+@@ -189,8 +189,8 @@ pub enum Language {
+ }
+ 
+ impl Language {
+-    /// The languages of the European release of Fire Emblem Awakening, the ones the settings offer.
+-    pub const IN_THE_GAME: [Language; 5] = [Language::English, Language::French, Language::German, Language::Italian, Language::Spanish];
++    /// The languages of the European release of Fire Emblem Echoes: Shadows of Valentia, the ones the settings offer.
++    pub const IN_THE_GAME: [Language; 6] = [Language::English, Language::French, Language::German, Language::Italian, Language::Spanish, Language::Dutch];
+ 
+     pub fn name(self) -> &'static str {
+         match self {
+diff --git a/crates/zakuro/src/update.rs b/crates/zakuro/src/update.rs
+index c325617..621ff7a 100644
+--- a/crates/zakuro/src/update.rs
++++ b/crates/zakuro/src/update.rs
+@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
+ use crate::zig::{fetch, windowless, Fetcher};
+ 
+ /// The tag of the release this build belongs to.
+-pub const RELEASE: &str = "v1.0.17";
++pub const RELEASE: &str = "v0.1.0";
+ /// The GitHub API address that describes the latest release.
+-const LATEST: &str = "https://api.github.com/repos/Zelkin1/fe-awakening-recomp/releases/latest";
++const LATEST: &str = "https://api.github.com/repos/AzizMtg/fe-echoes-recomp/releases/latest";
+ /// The end of the file name of the release asset that holds the launcher for this system: a zip on Windows, an AppImage on Linux.
+ const ASSET_SUFFIX: &str = if cfg!(windows) { "-windows-x64.zip" } else { "-x86_64.AppImage" };
+ /// The folder next to the launcher where an update is downloaded and unpacked.
+@@ -216,12 +216,12 @@ mod tests {
+ 
+     #[test]
+     fn the_latest_release_names_the_asset_of_this_system() {
+-        let json = br#"{"tag_name":"v0.2.7","assets":[{"name":"notes.txt","browser_download_url":"https://x/notes.txt","size":3},{"name":"fe-awakening-launcher-v0.2.7-windows-x64.zip","browser_download_url":"https://x/z.zip","size":9000000},{"name":"fe-awakening-launcher-v0.2.7-x86_64.AppImage","browser_download_url":"https://x/a.AppImage","size":40000000}]}"#;
++        let json = br#"{"tag_name":"v0.2.7","assets":[{"name":"notes.txt","browser_download_url":"https://x/notes.txt","size":3},{"name":"fe-echoes-launcher-v0.2.7-windows-x64.zip","browser_download_url":"https://x/z.zip","size":9000000},{"name":"fe-echoes-launcher-v0.2.7-x86_64.AppImage","browser_download_url":"https://x/a.AppImage","size":40000000}]}"#;
+         let release = parse(json).unwrap();
+         assert_eq!(release.tag, "v0.2.7");
+         let expected = if cfg!(windows) { ("https://x/z.zip", 9_000_000) } else { ("https://x/a.AppImage", 40_000_000) };
+         assert_eq!((release.url.as_str(), release.size), expected);
+-        assert_eq!(release.name.trim_end_matches(ASSET_SUFFIX), "fe-awakening-launcher-v0.2.7");
++        assert_eq!(release.name.trim_end_matches(ASSET_SUFFIX), "fe-echoes-launcher-v0.2.7");
+         assert!(parse(br#"{"tag_name":"v0.2.7","assets":[]}"#).is_none());
+     }
+ }

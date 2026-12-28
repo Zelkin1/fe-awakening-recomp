@@ -12,6 +12,10 @@ use crate::scenes::{BATTLE, BRIEF_FORECAST, EXP, FORECAST, LEFT_BANNER, ON_UNIT,
 /// The program id of Fire Emblem Awakening.
 pub const FIRE_EMBLEM_AWAKENING: u64 = 0x0004_0000_0009_F100;
 
+/// The program id of the European release of Fire Emblem Echoes: Shadows of Valentia.
+/// It has no description of its screens yet, so the features that follow the screens stay off for it.
+pub const FIRE_EMBLEM_ECHOES: u64 = 0x0004_0000_001B_4100;
+
 /// The markers and the pieces of the screens of one game.
 pub struct GameUi {
     /// The draws of the game to watch for.

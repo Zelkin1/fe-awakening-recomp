@@ -1,6 +1,7 @@
 /*
 
 !/.gitignore
+!/.gitattributes
 !/.recomp.json
 !/README.md
 !/LEGAL.md
@@ -19,9 +20,19 @@
 !/tools/env.sh
 !/tools/licenses.py
 
-!/mods/
-/mods/*
-!/mods/feet/
-/mods/feet/*
-!/mods/feet/README.md
-!/mods/feet/zakuro-feet.patch
+# Game dumps and anything built from them never go in the repository,
+# wherever they are put. These rules come last so that they win over the
+# folders let in above.
+/ROM/
+*.3ds
+*.cci
+*.cia
+*.cxi
+*.app
+*.3dsx
+*.lz
+*.bch
+*.bcsar
+*.bfnt
+romfs/
+exefs/

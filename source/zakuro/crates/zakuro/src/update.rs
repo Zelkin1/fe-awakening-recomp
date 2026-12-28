@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use crate::zig::{fetch, windowless, Fetcher};
 
 /// The tag of the release this build belongs to.
-pub const RELEASE: &str = "v1.0.17";
+pub const RELEASE: &str = "v0.1.0";
 /// The GitHub API address that describes the latest release.
-const LATEST: &str = "https://api.github.com/repos/Zelkin1/fe-awakening-recomp/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/AzizMtg/fe-echoes-recomp/releases/latest";
 /// The end of the file name of the release asset that holds the launcher for this system: a zip on Windows, an AppImage on Linux.
 const ASSET_SUFFIX: &str = if cfg!(windows) { "-windows-x64.zip" } else { "-x86_64.AppImage" };
 /// The folder next to the launcher where an update is downloaded and unpacked.
@@ -216,12 +216,12 @@ mod tests {
 
     #[test]
     fn the_latest_release_names_the_asset_of_this_system() {
-        let json = br#"{"tag_name":"v0.2.7","assets":[{"name":"notes.txt","browser_download_url":"https://x/notes.txt","size":3},{"name":"fe-awakening-launcher-v0.2.7-windows-x64.zip","browser_download_url":"https://x/z.zip","size":9000000},{"name":"fe-awakening-launcher-v0.2.7-x86_64.AppImage","browser_download_url":"https://x/a.AppImage","size":40000000}]}"#;
+        let json = br#"{"tag_name":"v0.2.7","assets":[{"name":"notes.txt","browser_download_url":"https://x/notes.txt","size":3},{"name":"fe-echoes-launcher-v0.2.7-windows-x64.zip","browser_download_url":"https://x/z.zip","size":9000000},{"name":"fe-echoes-launcher-v0.2.7-x86_64.AppImage","browser_download_url":"https://x/a.AppImage","size":40000000}]}"#;
         let release = parse(json).unwrap();
         assert_eq!(release.tag, "v0.2.7");
         let expected = if cfg!(windows) { ("https://x/z.zip", 9_000_000) } else { ("https://x/a.AppImage", 40_000_000) };
         assert_eq!((release.url.as_str(), release.size), expected);
-        assert_eq!(release.name.trim_end_matches(ASSET_SUFFIX), "fe-awakening-launcher-v0.2.7");
+        assert_eq!(release.name.trim_end_matches(ASSET_SUFFIX), "fe-echoes-launcher-v0.2.7");
         assert!(parse(br#"{"tag_name":"v0.2.7","assets":[]}"#).is_none());
     }
 }

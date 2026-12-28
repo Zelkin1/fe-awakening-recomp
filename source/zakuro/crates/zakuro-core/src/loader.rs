@@ -201,11 +201,6 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     }
 
-    // The hooks of the game are added to the library of recompiled code.
-    if let Some(library) = system.recompiled.as_mut() {
-        add_game_hooks(library, title.program_id(), &build);
-    }
-
     let mut on_gpu = false;
     if system.config.hardware_renderer {
         match system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), Some(title.program_id())) {
@@ -219,6 +214,10 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     if on_gpu && !system.config.bloom {
         system.gpu.set_bloom(false);
         log::info!("bloom off");
+    }
+    if on_gpu && system.config.late_reads {
+        system.gpu.set_late_reads(true);
+        log::info!("the CPU reads what the GPU drew a frame late");
     }
     if on_gpu && system.config.anisotropy > 1 {
         let samples = system.gpu.set_anisotropy(system.config.anisotropy);
@@ -285,17 +284,8 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
         library.place(&module.name, module.base, &mut system.memory);
     }
     system.hints = Some(crate::hints::Hints::new(path, text));
-    add_game_hooks(&mut library, title.program_id(), &crate::enhancements::build(title));
     system.recompiled = Some(library);
     Ok(())
-}
-
-/// Adds the hooks of the project to the recompiled library, for the games and builds they were made for.
-fn add_game_hooks(library: &mut crate::recompiled::Library, program_id: u64, build: &str) {
-    // The addresses of the foot hook are those of revision 0 of Fire Emblem Awakening.
-    if program_id == crate::game_ui::FIRE_EMBLEM_AWAKENING && build == "rev0" {
-        library.hook(crate::feet::SKINNING_PRODUCT, crate::feet::keep_feet_on_the_ground);
-    }
 }
 
 /// where the executable's code is.

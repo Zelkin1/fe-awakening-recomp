@@ -1,0 +1,100 @@
+diff --git a/src/rom.rs b/src/rom.rs
+index eccab18..17e7459 100644
+--- a/src/rom.rs
++++ b/src/rom.rs
+@@ -54,6 +54,29 @@ fn ascii(bytes: &[u8]) -> String {
+     String::from_utf8_lossy(&bytes[..end]).into_owned()
+ }
+ 
++/// whether an executable partition's contents are in the clear, from the
++/// header of its ExeFS, every file named in ASCII and lying within the
++/// ExeFS, and the first bytes of its RomFS when it has one, IVFC.
++fn in_the_clear(exefs: &[u8], exefs_size: u64, romfs_magic: Option<&[u8]>) -> bool {
++    let mut files = 0;
++    for entry in exefs.as_chunks::<16>().0.iter().take(10) {
++        let name = &entry[..8];
++        let length = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
++        if length == 0 {
++            if name.iter().any(|&byte| byte != 0) || u32_at(entry, 12) != 0 {
++                return false;
++            }
++            continue;
++        }
++        let named = name[..length].iter().all(u8::is_ascii_graphic) && name[length..].iter().all(|&byte| byte == 0);
++        if !named || EXEFS_HEADER_SIZE + u32_at(entry, 8) as u64 + u32_at(entry, 12) as u64 > exefs_size {
++            return false;
++        }
++        files += 1;
++    }
++    files > 0 && romfs_magic.is_none_or(|magic| magic == b"IVFC")
++}
++
+ /// where one segment of the code is mapped, from the exheader.
+ #[derive(Debug, Clone, Copy)]
+ pub struct CodeSetInfo {
+@@ -291,21 +314,30 @@ impl Title {
+         if &header[0x100..0x104] != b"NCCH" {
+             return error("the executable partition has no NCCH header");
+         }
+-        let flags = &header[0x188..0x190];
+-        // the partition is readable as it is when it says so, or when it was
+-        // never encrypted
+-        if flags[7] & 0x04 == 0 && flags[3] != 0 {
+-            return error("the dump is encrypted, it has to be decrypted first");
+-        }
++        let flags = header[0x188..0x190].to_vec();
+         let program_id = u64_at(&header, 0x118);
+         let exefs = ncch + u32_at(&header, 0x1A0) as u64 * MEDIA_UNIT;
++        let exefs_size = u32_at(&header, 0x1A4) as u64 * MEDIA_UNIT;
+         let romfs_offset = ncch + u32_at(&header, 0x1B0) as u64 * MEDIA_UNIT;
+         let has_romfs = u32_at(&header, 0x1B4) != 0 && flags[7] & 0x02 == 0;
+ 
+-        let exheader = ExHeader::read(&read(&mut file, ncch + NCCH_HEADER_SIZE, 0x400)?);
+-
+         // ten files, a name, an offset past the header and a size each
+         let table = read(&mut file, exefs, EXEFS_HEADER_SIZE as usize)?;
++        // the partition is readable as it is when it says so, or when it was
++        // never encrypted. some decrypters put the contents in the clear and
++        // leave the flags as they were, which the ExeFS naming its files in
++        // ASCII and the RomFS starting with IVFC tell, as both are random
++        // bytes while encrypted
++        if flags[7] & 0x04 == 0 && flags[3] != 0 {
++            let romfs_magic = if has_romfs { Some(read(&mut file, romfs_offset, 4)?) } else { None };
++            if !in_the_clear(&table, exefs_size, romfs_magic.as_deref()) {
++                return error("the dump is encrypted, it has to be decrypted first");
++            }
++            eprintln!("the dump is flagged as encrypted, but its contents read in the clear, so it is read as a decrypted one");
++        }
++
++        let exheader = ExHeader::read(&read(&mut file, ncch + NCCH_HEADER_SIZE, 0x400)?);
++
+         let code = table
+             .as_chunks::<16>()
+             .0
+@@ -576,6 +608,26 @@ pub(crate) mod tests {
+         std::fs::remove_file(path).unwrap();
+     }
+ 
++    /// a dump a decrypter put in the clear but left flagged as encrypted is
++    /// read, and one still encrypted is refused.
++    #[test]
++    fn a_dump_in_the_clear_but_flagged_as_encrypted_is_read() {
++        let path = rom("flagged", &[1, 2, 3, 4], &[("a.bin", b"a")]);
++        let mut dump = std::fs::read(&path).unwrap();
++        // the crypto method at 0x18B, the flags at 0x18F lose NoCrypto, and
++        // the ExeFS spans its header and the code, as in a real dump
++        dump[0x18B] = 1;
++        dump[0x18F] = 0;
++        put(&mut dump, 0x1A4, &2u32.to_le_bytes());
++        std::fs::write(&path, &dump).unwrap();
++        assert_eq!(Title::load(&path).unwrap().code().unwrap(), [1, 2, 3, 4]);
++        // an encrypted ExeFS header names no files in ASCII
++        put(&mut dump, 0x600, &[0x9C, 0x31, 0xE7, 0x05, 0x6A, 0xD2, 0x18, 0xB4]);
++        std::fs::write(&path, &dump).unwrap();
++        assert!(Title::load(&path).is_err());
++        std::fs::remove_file(path).unwrap();
++    }
++
+     /// a literal and a run, the smallest stream that exercises both.
+     #[test]
+     fn backwards_lzss_decompresses() {

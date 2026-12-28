@@ -1,0 +1,861 @@
+diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
+index 1bd43f2..7fad8c6 100644
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -299,6 +299,9 @@ pub const AUDIO_SAMPLE_RATE: f64 = kernel::thread::CPU_CLOCK_HZ as f64 / 8192.0;
+ /// how often the scheduler is forced to run even if no thread yields.
+ pub const PREEMPT_INTERVAL: u64 = 8192;
+ 
++/// how far a run of recompiled code can go past its budget to finish a block that does not fit in it, see System::run_recompiled.
++const MOST_PAST_THE_BUDGET: u64 = 1 << 14;
++
+ /// how many instruction addresses are kept for fault reports.
+ const HISTORY_LENGTH: usize = 64;
+ 
+@@ -643,7 +646,16 @@ impl System {
+         let linear_base = self.kernel.linear_base;
+         // SAFETY: as in step, until the run is over
+         unsafe { self.memory.set_gpu_sync(memory::GpuSync { gpu, linear_base, sync: sync_for_cpu, sync_write: sync_for_cpu_write }) };
+-        let (ran, stop) = library.run(&mut self.cpu, &mut self.memory, budget);
++        let (mut ran, mut stop) = library.run(&mut self.cpu, &mut self.memory, budget);
++        // A block that does not fit in what is left of the budget runs whole, a little past where the scheduler wanted to look.
++        // Otherwise the interpreter runs it, up to the next place the code can be entered.
++        // The unrolled code of video decoders has blocks of hundreds of instructions, and Fire Emblem Echoes ran one of 824 in the interpreter about 50 times a frame in its cutscenes.
++        // The budget doubles until the block fits, so the run goes past the limit by less than the block.
++        let mut more = budget;
++        while ran == 0 && matches!(stop, recompiled::Stop::Left) && more < MOST_PAST_THE_BUDGET {
++            more = (more * 2).max(64);
++            (ran, stop) = library.run(&mut self.cpu, &mut self.memory, more);
++        }
+         self.memory.clear_gpu_sync();
+         self.recompiled_instructions += ran;
+         if event.is_some_and(|tick| self.cpu.cycles >= tick) {
+diff --git a/crates/zakuro-gpu/shaders/recast.comp b/crates/zakuro-gpu/shaders/recast.comp
+index 383c6eb..f4ecf49 100644
+--- a/crates/zakuro-gpu/shaders/recast.comp
++++ b/crates/zakuro-gpu/shaders/recast.comp
+@@ -2,7 +2,7 @@
+ 
+ // A depth buffer made out of a color buffer that the GPU drew over some of the same memory, as the bytes of memory would read.
+ // Titles use the memory of a color buffer they are done with as a depth buffer, as Fire Emblem Echoes does every frame.
+-// The color comes as RGBA8 words in the rows of its image, top first, at the scale it was drawn at.
++// The color comes as RGBA8 words in the rows of its image, top first, at the scale it was drawn at, tiled as the PICA draws or in plain rows.
+ // The depth comes the same way, as it was before, for the rows of its image that change: a word for each sample, 24 bits of depth, then the stencil as bytes, four to a word.
+ // The bytes of the depth buffer that the color buffer drew take the color's bytes, and the rest keep what the depth buffer had.
+ // Each invocation does four samples side by side, so that it writes a whole word of stencil.
+@@ -34,6 +34,8 @@ layout(push_constant) uniform Recast {
+     // The first row of the depth image that changes, and how many do, at the scale.
+     int first_row;
+     int rows;
++    // Whether the color buffer is in plain rows rather than tiled, as the bytes that uncast.comp leaves are.
++    int linear;
+ } r;
+ 
+ // The pixel of an 8x8 tile at x and y, as the PICA orders them.
+@@ -45,13 +47,17 @@ uint morton(uint x, uint y) {
+ uint color_byte(uint at, uint sx, uint sy) {
+     uint pixel = at >> 2u;
+     uint lane = at & 3u;
+-    uint tile = pixel >> 6u;
+-    uint inside = pixel & 63u;
+-    uint tx = (inside & 1u) | ((inside >> 1u) & 2u) | ((inside >> 2u) & 4u);
+-    uint ty = ((inside >> 1u) & 1u) | ((inside >> 2u) & 2u) | ((inside >> 3u) & 4u);
+-    uint across = uint(r.color_width) / 8u;
+-    uint x = (tile % across) * 8u + tx;
+-    uint y = (tile / across) * 8u + ty;
++    uint x = pixel % uint(r.color_width);
++    uint y = pixel / uint(r.color_width);
++    if (r.linear == 0) {
++        uint tile = pixel >> 6u;
++        uint inside = pixel & 63u;
++        uint tx = (inside & 1u) | ((inside >> 1u) & 2u) | ((inside >> 2u) & 4u);
++        uint ty = ((inside >> 1u) & 1u) | ((inside >> 2u) & 2u) | ((inside >> 3u) & 4u);
++        uint across = uint(r.color_width) / 8u;
++        x = (tile % across) * 8u + tx;
++        y = (tile / across) * 8u + ty;
++    }
+     uint s = uint(r.scale);
+     // The rows of the image run the other way from memory.
+     uint column = x * s + sx;
+diff --git a/crates/zakuro-gpu/shaders/uncast.comp b/crates/zakuro-gpu/shaders/uncast.comp
+new file mode 100644
+index 0000000..346d29f
+--- /dev/null
++++ b/crates/zakuro-gpu/shaders/uncast.comp
+@@ -0,0 +1,99 @@
++#version 450
++
++// An RGBA8 color buffer made out of a depth buffer that the GPU drew over some of the same memory, as the bytes of memory would read.
++// It is the other way from recast.comp, and Fire Emblem Echoes needs both every frame of its cutscenes.
++// The color buffer is tiled as the PICA draws, or in plain rows, which holds any run of bytes.
++// The depth comes as a word for each sample, 24 bits of depth, in the rows of its image, top first, at the scale it was drawn at, for the rows that the color needs, then its stencil as bytes, four to a word.
++// The color comes the same way, as it was before, for the rows of its image that change, RGBA8 words.
++// The bytes of the color buffer that the depth buffer drew take the depth's bytes, and the rest keep what the color buffer had.
++// The compiler of the runtime, naga, takes this source, so it keeps to what naga reads.
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(std430, set = 0, binding = 0) buffer Words {
++    uint words[];
++};
++
++layout(push_constant) uniform Uncast {
++    // The sizes of the two buffers at the resolution of the console.
++    int color_width;
++    int color_height;
++    int depth_width;
++    int depth_height;
++    // How many times the resolution of the console the images are.
++    int scale;
++    // The bytes of a sample of depth, 3 for D24 or 4 for D24S8.
++    int depth_bytes;
++    // How many bytes into the memory of the color buffer the depth buffer starts, which can be before it.
++    int depth_at;
++    // The bytes of the color buffer, from its start, that take the depth's bytes.
++    int moved_start;
++    int moved_end;
++    // Whether the color buffer is in plain rows rather than tiled.
++    int linear;
++    // Where the words of color, of depth and of stencil start in the buffer.
++    int colors_at;
++    int depths_at;
++    int stencils_at;
++    // The first row of the color image that changes and how many do, and the first row of the depth image in the buffer, at the scale.
++    int first_row;
++    int rows;
++    int depth_first_row;
++} r;
++
++// The pixel of an 8x8 tile at x and y, as the PICA orders them.
++uint morton(uint x, uint y) {
++    return (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
++}
++
++// The byte of memory of the depth buffer at an offset from its start, out of the sample of its image that sits where (sx, sy) does in the scaled pixel.
++uint depth_byte(uint at, uint sx, uint sy) {
++    uint bytes = uint(r.depth_bytes);
++    uint sample_index = at / bytes;
++    uint lane = at % bytes;
++    uint tile = sample_index >> 6u;
++    uint inside = sample_index & 63u;
++    uint tx = (inside & 1u) | ((inside >> 1u) & 2u) | ((inside >> 2u) & 4u);
++    uint ty = ((inside >> 1u) & 1u) | ((inside >> 2u) & 2u) | ((inside >> 3u) & 4u);
++    uint across = uint(r.depth_width) / 8u;
++    uint x = (tile % across) * 8u + tx;
++    uint y = (tile / across) * 8u + ty;
++    uint s = uint(r.scale);
++    uint width = uint(r.depth_width) * s;
++    // The rows of the image run the other way from memory.
++    uint column = x * s + sx;
++    uint row = (uint(r.depth_height) - 1u - y) * s + sy - uint(r.depth_first_row);
++    uint index = row * width + column;
++    if (lane < 3u) {
++        return (words[uint(r.depths_at) + index] >> (lane * 8u)) & 255u;
++    }
++    return (words[uint(r.stencils_at) + index / 4u] >> ((index % 4u) * 8u)) & 255u;
++}
++
++void main() {
++    uint s = uint(r.scale);
++    uint width = uint(r.color_width) * s;
++    uint column = gl_GlobalInvocationID.x;
++    uint line = gl_GlobalInvocationID.y;
++    if (column >= width || line >= uint(r.rows)) {
++        return;
++    }
++    uint row = uint(r.first_row) + line;
++    uint x = column / s;
++    uint sx = column % s;
++    // The image's row counts from the top of the image, the last row of memory.
++    uint y = uint(r.color_height) - 1u - row / s;
++    uint sy = row % s;
++    uint pixel = r.linear != 0 ? y * uint(r.color_width) + x : ((y / 8u) * (uint(r.color_width) / 8u) + x / 8u) * 64u + morton(x & 7u, y & 7u);
++    uint at = pixel * 4u;
++    uint index = uint(r.colors_at) + line * width + column;
++    uint word = words[index];
++    for (uint k = 0u; k < 4u; k++) {
++        int offset = int(at + k);
++        if (offset >= r.moved_start && offset < r.moved_end) {
++            // memory holds alpha, blue, green and red, the image red, green, blue and alpha from its lowest byte
++            uint shift = (3u - k) * 8u;
++            word = (word & ~(255u << shift)) | (depth_byte(uint(offset - r.depth_at), sx, sy) << shift);
++        }
++    }
++    words[index] = word;
++}
+diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
+index 09d5df4..8582d03 100644
+--- a/crates/zakuro-gpu/src/raster.rs
++++ b/crates/zakuro-gpu/src/raster.rs
+@@ -3521,8 +3521,10 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
+                     log::error!("the GPU could not write back a buffer, {error}");
+                 }
+             }
++            // a texture without smaller levels can be a run of tiles of a buffer drawn, see Hardware::tile_source
++            let single = range.is_some_and(|(_, _, levels)| levels <= 1);
+             *drawn = drawn_texture(registers, memory, unit)
+-                .filter(|texture| hardware.holds_now(memory, texture) || hardware.holds_unchanged(memory, texture));
++                .filter(|texture| hardware.holds_now(memory, texture) || hardware.holds_unchanged(memory, texture) || (single && hardware.holds_tiles(texture)));
+             if let Some(texture) = drawn {
+                 past[unit] = !hardware.covers(texture);
+                 continue;
+@@ -5304,6 +5306,58 @@ mod tests {
+         assert_eq!(ColorFormat::Rgba8.decode(&target), [0, 0, 255, 255], "the draw with the depth buffer went on");
+     }
+ 
++    /// A color buffer over a depth buffer that the GPU drew is made out of the depth's bytes on the GPU, and the depth's bytes past it go to plain rows of their own.
++    /// A draw with the depth buffer again takes both back, one after the other, and memory gets what the depth buffer drew and what the color buffer drew over it, as it would writing each back in turn.
++    #[cfg(feature = "vulkan")]
++    #[test]
++    fn a_color_buffer_over_a_drawn_depth_buffer_is_made_from_its_bytes_and_back() {
++        const TARGET: u32 = 0x8000;
++        let mut depth = target_registers();
++        sized(&mut depth, 16, 16);
++        depth[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
++        depth[REG_DEPTH_BUFFER_ADDRESS] = COLOR >> 3;
++        depth[REG_DEPTH_BUFFER_FORMAT] = 2;
++        depth[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
++        depth[REG_DEPTHMAP_ENABLE] = 1;
++        // tested always and written, then tested always and not written
++        let mut writes = depth.clone();
++        writes[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4 | 1 << 12;
++        depth[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4;
++        // a color buffer of 8 by 16 over the first 512 of the depth buffer's 768 bytes, green in its first rows of memory
++        let mut narrow = target_registers();
++        sized(&mut narrow, 8, 16);
++        narrow[REG_VIEWPORT_XY] = 8 << 16;
++        narrow[REG_VIEWPORT_HEIGHT] = float24(4.0);
++        // the depth buffer's bytes as memory gets them, from a run with it alone
++        let Ok(hardware) = hardware::Hardware::new() else { return };
++        let mut alone = ConsoleMemory::default();
++        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++        rasterize_shaded(&writes, &mut alone, &mut resources, &cover(-0.3, RED));
++        resources.hardware.as_mut().unwrap().flush(&mut alone).unwrap();
++        let mut expected = [0u8; 768];
++        alone.read(COLOR, &mut expected);
++        assert!(expected.iter().any(|&b| b != 0), "the depth buffer holds something");
++
++        let Ok(hardware) = hardware::Hardware::new() else { return };
++        let (_, recasts) = hardware.reshapes();
++        let mut memory = ConsoleMemory::default();
++        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++        rasterize_shaded(&writes, &mut memory, &mut resources, &cover(-0.3, RED));
++        rasterize_shaded(&narrow, &mut memory, &mut resources, &cover(-0.5, GREEN));
++        rasterize_shaded(&depth, &mut memory, &mut resources, &cover(-0.3, BLUE));
++        let mut drawn = [0u8; 768];
++        if recasts {
++            memory.read(COLOR, &mut drawn);
++            assert_eq!(drawn, [0; 768], "nothing came down to memory on the way");
++        }
++        resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
++        memory.read(COLOR, &mut drawn);
++        let mut green = [0u8; 4];
++        ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
++        assert!(drawn[..256].chunks(4).all(|p| p == green), "{:?}", &drawn[..4]);
++        assert_eq!(drawn[256..], expected[256..], "the depth buffer's bytes past what the color buffer drew");
++    }
++
+     /// a fill over the first rows of a buffer the GPU drew leaves only the
+     /// rest of the drawing to come down, so a buffer of another shape over
+     /// the filled rows does not have it written back first.
+@@ -6775,6 +6829,70 @@ mod tests {
+         assert!(colors.len() > 8, "only {} colors", colors.len());
+     }
+ 
++    /// A texture narrower than a buffer the GPU drew, which is a run of its tiles starting partway along a row of them, is copied on the GPU, and samples as it would from memory.
++    #[cfg(feature = "vulkan")]
++    #[test]
++    fn a_texture_of_tiles_of_a_drawn_buffer_samples_like_memory() {
++        let (Ok(first), Ok(second)) = (hardware::Hardware::new(), hardware::Hardware::new()) else { return };
++        const SIZE: u32 = 32;
++        const TARGET: u32 = 0x10_0000;
++        // 16 by 16 from the sixth tile on, the last three tiles of the first row of tiles and the first of the next, then the same of the rows after
++        const OFFSET: u32 = 5 * 64 * 4;
++        let mut drawing = target_registers();
++        sized(&mut drawing, SIZE, SIZE);
++        let mut sampling = target_registers();
++        sampling[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
++        sized(&mut sampling, 16, 16);
++        sampling[REG_TEXTURE_CONFIG] = 1;
++        sampling[REG_TEXTURE0_DIMENSIONS] = 16 | (16 << 16);
++        sampling[REG_TEXTURE0_ADDRESS] = (COLOR + OFFSET) >> 3;
++        sampling[0x0C0] = 0x3 | (0x3 << 16);
++        for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
++            sampling[stage] = 0xF | (0xF << 16);
++        }
++        let mut seed = 9u32;
++        let mut random = move || {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 8) as f32 / (1 << 24) as f32
++        };
++        let triangles: Vec<Vec<Vertex>> = (0..30)
++            .map(|_| {
++                let color = [random(), random(), random(), random()];
++                (0..3)
++                    .map(|_| Vertex { clip: [random() * 2.0 - 1.0, random() * 2.0 - 1.0, -0.5, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
++                    .collect()
++            })
++            .collect();
++        let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0, 0.0], [-1.0, 3.0, 0.0, 2.0]]
++            .into_iter()
++            .map(|[x, y, u, v]| Vertex { clip: [x, y, -0.5, 1.0], color: [1.0; 4], texcoords: [[u, v], [0.0; 2], [0.0; 2]], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
++            .collect();
++        let mut results = Vec::new();
++        for (hardware, back_first) in [(first, false), (second, true)] {
++            let (reshapes, _) = hardware.reshapes();
++            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++            let mut memory = ConsoleMemory::default();
++            for triangle in &triangles {
++                rasterize_shaded(&drawing, &mut memory, &mut resources, triangle);
++            }
++            let hardware = resources.hardware.as_mut().unwrap();
++            if back_first {
++                hardware.flush(&mut memory).unwrap();
++            } else if reshapes {
++                let texture = DrawnTexture { addr: COLOR + OFFSET, width: 16, height: 16, format: ColorFormat::Rgba8 };
++                assert!(hardware.holds_tiles(&texture), "the texture comes from the tiles on the GPU");
++            }
++            rasterize_shaded(&sampling, &mut memory, &mut resources, &quad);
++            resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
++            let mut sampled = vec![0u8; 16 * 16 * 4];
++            memory.read(TARGET, &mut sampled);
++            results.push(sampled);
++        }
++        assert!(results[0] == results[1], "the copy on the GPU samples as memory does");
++        let colors: std::collections::HashSet<&[u8]> = results[0].chunks(4).collect();
++        assert!(colors.len() > 4, "only {} colors", colors.len());
++    }
++
+     /// a display transfer out of a buffer drawn on the GPU leaves the same
+     /// bytes as the CPU's, whatever the formats, flip, downscale and layout,
+     /// and from rows into the buffer as well as its start.
+diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
+index 5a8184b..4c55bc7 100644
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -631,6 +631,27 @@ struct Recast {
+     rows: (u32, u32),
+ }
+ 
++/// How what another surface drew over the memory of one being looked up comes to it on the GPU.
++enum Plan {
++    Reshape(Reshape),
++    Recast(Recast),
++    Uncast(Uncast),
++}
++
++/// A color buffer made on the GPU out of a depth buffer drawn over the same memory, see uncast_plan.
++struct Uncast {
++    /// The depth buffer.
++    from: usize,
++    /// The rows drawn that the depth buffer keeps, before the color buffer, rows of its memory.
++    left: Option<(u32, u32)>,
++    /// Where the bytes the depth buffer drew past the color buffer go, a color buffer in plain rows of its own: its address, width and height.
++    rest: Option<(u32, u32, u32)>,
++    /// The bytes of the color buffer, from its start, that take the depth's bytes.
++    moved: (u32, u32),
++    /// The rows of memory of the color buffer that the shader changes, whole rows of tiles.
++    rows: (u32, u32),
++}
++
+ /// Whether rows drawn move between surfaces over the same memory on the GPU.
+ /// `ZAKURO_GPU_RESHAPE=0` turns this off, so that guest memory gets the rows and the other surface reads them from there, as before.
+ fn reshapes() -> bool {
+@@ -1756,6 +1777,8 @@ pub struct Hardware {
+     /// Made the first time a depth buffer is made out of a color buffer, see recast, with the buffer the words go through.
+     recast: Option<Compute>,
+     recast_words: Option<Local>,
++    /// Made the first time a color buffer is made out of a depth buffer, see uncast, which goes through recast_words too.
++    uncast: Option<Compute>,
+     /// The samplers that are made, by their filtering and the anisotropy that they filter with.
+     samplers: QuickMap<(Filtering, u32), vk::Sampler>,
+     /// How many samples anisotropic filtering takes along a texture seen at an angle, 1 when it is off.
+@@ -2026,6 +2049,7 @@ impl Hardware {
+                 samples: None,
+                 recast: None,
+                 recast_words: None,
++                uncast: None,
+                 samplers: QuickMap::default(),
+                 anisotropy: 1,
+                 max_anisotropy: if filters_anisotropically { properties.limits.max_sampler_anisotropy as u32 } else { 1 },
+@@ -2841,21 +2865,20 @@ impl Hardware {
+         let others: Vec<usize> = (0..self.surfaces.len())
+             .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
+             .collect();
+-        // rows another surface drew in the same layout move over on the GPU,
+-        // anything else comes down through guest memory
+-        let reshape = match others.as_slice() {
+-            &[other] => self.reshape_plan(memory, index, other),
+-            _ => None,
+-        };
+-        // a depth buffer over a color buffer is made out of it on the GPU
+-        let recast = match others.as_slice() {
+-            &[other] if reshape.is_none() => self.recast_plan(memory, index, other),
+-            _ => None,
++        // What other surfaces drew moves over on the GPU: rows of the same layout, and depth buffers made out of color buffers and the other way.
++        // Each goes in turn, the bytes of each are its own.
++        // When any of them cannot, they all come down through guest memory.
++        let plans: Option<Vec<Plan>> = others.iter().map(|&other| self.plan(memory, index, other, &others)).collect();
++        let plans = match plans {
++            Some(plans) => plans,
++            None => {
++                if !others.is_empty() {
++                    self.write_back(memory, others)?;
++                    self.begin()?;
++                }
++                Vec::new()
++            }
+         };
+-        if reshape.is_none() && recast.is_none() && !others.is_empty() {
+-            self.write_back(memory, others)?;
+-            self.begin()?;
+-        }
+         // into the last lookup's buffer, a surface's worth of bytes allocated
+         // for each costs more than reading them. compared in place where
+         // memory is in one piece, most lookups find nothing changed
+@@ -2883,11 +2906,12 @@ impl Hardware {
+         }
+         self.scratch = bytes;
+         // over what memory gave it, as a draw would go
+-        if let Some(plan) = reshape {
+-            self.reshape(memory, index, plan)?;
+-        }
+-        if let Some(plan) = recast {
+-            self.recast(memory, index, plan)?;
++        for plan in plans {
++            match plan {
++                Plan::Reshape(plan) => self.reshape(memory, index, plan)?,
++                Plan::Recast(plan) => self.recast(memory, index, plan)?,
++                Plan::Uncast(plan) => self.uncast(memory, index, plan)?,
++            }
+         }
+         self.surfaces[index].checked = true;
+         Ok(index)
+@@ -2910,6 +2934,18 @@ impl Hardware {
+         }
+     }
+ 
++    /// How what one surface drew over the memory of another, which is being looked up, can come to it on the GPU, when it can.
++    /// The batch is every surface whose drawing comes to it in the same lookup, which a plan does not count as drawn over the rows it changes.
++    fn plan<M: GpuMemory>(&self, memory: &mut M, to: usize, from: usize, batch: &[usize]) -> Option<Plan> {
++        if let Some(plan) = self.reshape_plan(memory, to, from) {
++            return Some(Plan::Reshape(plan));
++        }
++        if let Some(plan) = self.recast_plan(memory, to, from, batch) {
++            return Some(Plan::Recast(plan));
++        }
++        self.uncast_plan(memory, to, from, batch).map(Plan::Uncast)
++    }
++
+     /// How the rows that one surface drew over the memory of another can move to the other on the GPU, when they can.
+     /// Both must be tiled buffers of the same kind, so that each tile of memory is the same pixels in both, and the rows must be whole rows of tiles of both.
+     /// Memory there must still hold what it did when the image of the source last matched it.
+@@ -3059,16 +3095,17 @@ impl Hardware {
+     /// The rows of the color buffer past it go to a color buffer of their own that starts where the depth buffer ends, narrower when that is what lines up with its tiles.
+     /// Then the color buffer keeps none of what it drew, and no two buffers hold the same bytes drawn.
+     /// Memory must still hold what it did when the image of the color buffer last matched it, as for reshape_plan.
+-    fn recast_plan<M: GpuMemory>(&self, memory: &mut M, to: usize, from: usize) -> Option<Recast> {
++    fn recast_plan<M: GpuMemory>(&self, memory: &mut M, to: usize, from: usize, batch: &[usize]) -> Option<Recast> {
+         let (t, f) = (&self.surfaces[to], &self.surfaces[from]);
+         if !reshapes() || f.kind != Kind::Color(ColorFormat::Rgba8) || !matches!(t.kind, Kind::Depth(3 | 4)) || self.depth_format == FLOAT_DEPTH_FORMAT {
+             return None;
+         }
+         // The depth buffer's own rows drawn would have to be weighed against the color's, which writing back does.
+-        if !t.tiled || !f.tiled || t.dirty.is_some() || t.stale.is_some() || f.stale.is_some() || f.twinned || t.twinned {
++        if !t.tiled || t.dirty.is_some() || t.stale.is_some() || f.stale.is_some() || f.twinned || t.twinned {
+             return None;
+         }
+-        if [t.width, t.height, f.width, f.height].iter().any(|side| !side.is_multiple_of(8)) {
++        // A color buffer in plain rows, bytes that uncast left, can be any number of rows.
++        if [t.width, t.height, f.width].iter().any(|side| !side.is_multiple_of(8)) || (f.tiled && !f.height.is_multiple_of(8)) {
+             return None;
+         }
+         let (first, last) = f.dirty?;
+@@ -3078,6 +3115,10 @@ impl Hardware {
+         if moved_start >= moved_end {
+             return None;
+         }
++        // Plain rows go into the depth buffer whole.
++        if !f.tiled && (start < moved_start || moved_end < end) {
++            return None;
++        }
+         // What the color buffer drew before the depth buffer it keeps, when that ends with a row of its tiles.
+         let left = match start < moved_start {
+             true if !(moved_start - f.addr).is_multiple_of(8 * from_row) => return None,
+@@ -3106,7 +3147,7 @@ impl Hardware {
+             ((moved_end - t.addr).div_ceil(depth_row).div_ceil(8) * 8).min(t.height),
+         );
+         let (rows_at, rows_len) = (t.addr + rows.0 * depth_row, (rows.1 - rows.0) * depth_row);
+-        if (0..self.surfaces.len()).any(|i| i != from && i != to && self.surfaces[i].dirty_overlaps(rows_at, rows_len)) {
++        if (0..self.surfaces.len()).any(|i| i != to && !batch.contains(&i) && self.surfaces[i].dirty_overlaps(rows_at, rows_len)) {
+             return None;
+         }
+         // What moves must be unchanged in memory, what the color keeps comes down as ever.
+@@ -3194,6 +3235,7 @@ impl Hardware {
+             stencils_at as i32,
+             first_row as i32,
+             rows as i32,
++            !self.surfaces[from].tiled as i32,
+         ];
+         let constants: Vec<u8> = constants.iter().flat_map(|c| c.to_le_bytes()).collect();
+         let info = [vk::DescriptorBufferInfo::default().buffer(words).offset(0).range(vk::WHOLE_SIZE)];
+@@ -3243,12 +3285,216 @@ impl Hardware {
+         Ok(())
+     }
+ 
++    /// How a color buffer can be made on the GPU out of the depth buffer drawn over its memory, when it can, the other way from recast_plan.
++    /// The color buffer must be RGBA8 and the depth buffer D24 or D24S8 in the 24 bits of an integer format, so that the shader gives the bytes of memory exactly.
++    /// What the depth buffer drew before the color buffer it keeps, when that ends with a row of its tiles.
++    /// What it drew past the color buffer goes to a color buffer in plain rows, which holds any run of bytes, and which recast_plan takes back into a depth buffer.
++    /// Then no two buffers hold the same bytes drawn.
++    /// Memory must still hold what it did when the image of the depth buffer last matched it, as for reshape_plan.
++    fn uncast_plan<M: GpuMemory>(&self, memory: &mut M, to: usize, from: usize, batch: &[usize]) -> Option<Uncast> {
++        let (t, f) = (&self.surfaces[to], &self.surfaces[from]);
++        if !reshapes() || t.kind != Kind::Color(ColorFormat::Rgba8) || !matches!(f.kind, Kind::Depth(3 | 4)) || self.depth_format == FLOAT_DEPTH_FORMAT {
++            return None;
++        }
++        // The color buffer's own rows drawn would have to be weighed against the depth's, which writing back does.
++        if !t.tiled || !f.tiled || t.dirty.is_some() || t.stale.is_some() || f.stale.is_some() || f.twinned || t.twinned {
++            return None;
++        }
++        if [t.width, t.height, f.width, f.height].iter().any(|side| !side.is_multiple_of(8)) {
++            return None;
++        }
++        let (first, last) = f.dirty?;
++        let depth_row = f.row_bytes();
++        let (start, end) = (f.addr + first * depth_row, f.addr + last * depth_row);
++        let (moved_start, moved_end) = (start.max(t.addr), end.min(t.addr + t.size()));
++        if moved_start >= moved_end {
++            return None;
++        }
++        let left = match start < moved_start {
++            true if !(moved_start - f.addr).is_multiple_of(8 * depth_row) => return None,
++            true => Some((first, (moved_start - f.addr) / depth_row)),
++            false => None,
++        };
++        let rest = if moved_end == end {
++            None
++        } else {
++            let rest = end - moved_end;
++            if !moved_end.is_multiple_of(4) || !rest.is_multiple_of(4) {
++                return None;
++            }
++            // as many pixels across as the depth buffer, or the widest of that halved, that the bytes make whole rows of
++            let width = std::iter::successors(Some(f.width), |&w| (w > 8).then_some(w / 2)).find(|&w| rest.is_multiple_of(w * 4))?;
++            if (0..self.surfaces.len()).any(|i| i != from && self.surfaces[i].dirty_overlaps(moved_end, rest)) {
++                return None;
++            }
++            Some((moved_end, width, rest / (width * 4)))
++        };
++        // The color buffer takes whole rows of tiles as drawn, the rest of them hold what it had, which nothing else drew over.
++        let color_row = t.row_bytes();
++        let rows = (
++            (moved_start - t.addr) / color_row / 8 * 8,
++            ((moved_end - t.addr).div_ceil(color_row).div_ceil(8) * 8).min(t.height),
++        );
++        let (rows_at, rows_len) = (t.addr + rows.0 * color_row, (rows.1 - rows.0) * color_row);
++        if (0..self.surfaces.len()).any(|i| i != to && !batch.contains(&i) && self.surfaces[i].dirty_overlaps(rows_at, rows_len)) {
++            return None;
++        }
++        let range = (moved_start - f.addr) as usize..(end - f.addr) as usize;
++        let unchanged = match memory.slice(moved_start, range.len()) {
++            Some(now) => f.shadows(range, now),
++            None => {
++                let mut now = vec![0; range.len()];
++                memory.read(moved_start, &mut now);
++                f.shadows(range, &now)
++            }
++        };
++        let moved = (moved_start - t.addr, moved_end - t.addr);
++        unchanged.then_some(Uncast { from, left, rest, moved, rows })
++    }
++
++    /// Makes a color buffer out of the depth buffer drawn over its memory, on the GPU, as the plan says.
++    /// The color buffer takes the rows as rows it drew, the bytes past it go to a color buffer in plain rows, and the depth buffer gives up what it drew.
++    fn uncast<M: GpuMemory>(&mut self, memory: &mut M, to: usize, plan: Uncast) -> Result<(), String> {
++        let from = plan.from;
++        if let Some((addr, width, height)) = plan.rest {
++            let rest = self.find_or_make(addr, (width, height), Kind::Color(ColorFormat::Rgba8), false)?;
++            // Its shadow is memory, which is unchanged under the depth buffer since its image last matched it.
++            let mut bytes = vec![0u8; self.surfaces[rest].size() as usize];
++            memory.read(addr, &mut bytes);
++            let surface = &mut self.surfaces[rest];
++            surface.keep(&bytes);
++            surface.dirty = None;
++            surface.stale = None;
++            surface.cleared = None;
++            surface.untwin();
++            self.uncast_into(rest, from, (0, width * height * 4), (0, height))?;
++            let surface = &mut self.surfaces[rest];
++            surface.drew((0, height));
++            surface.guard_writes(memory);
++            self.overdrawn(rest, (0, height), Some(from));
++        }
++        self.uncast_into(to, from, plan.moved, plan.rows)?;
++        let source = &mut self.surfaces[from];
++        source.dirty = plan.left;
++        source.guarded = None;
++        source.write_guarded = None;
++        source.checked = false;
++        match plan.left {
++            // Guarded again over what it keeps, as a draw guards what it draws.
++            Some(_) => {
++                source.guard(memory);
++                source.guard_writes(memory);
++            }
++            None => {
++                source.cleared = None;
++                // Its image is not what memory holds, and its next use takes memory again.
++                source.shadow.clear();
++                source.pixel = None;
++            }
++        }
++        let target = &mut self.surfaces[to];
++        target.drew(plan.rows);
++        target.guard_writes(memory);
++        self.overdrawn(to, plan.rows, None);
++        Ok(())
++    }
++
++    /// Records the shader that writes the bytes of a depth buffer into a color buffer, uncast.comp, over the bytes moved of the color buffer, from its start, in the rows of its memory given.
++    fn uncast_into(&mut self, to: usize, from: usize, moved: (u32, u32), rows: (u32, u32)) -> Result<(), String> {
++        let (pipeline_layout, pipeline) = self.uncast_pipeline()?;
++        let scale = self.scale;
++        let (color_width, color_height, linear) = (self.surfaces[to].width, self.surfaces[to].height, !self.surfaces[to].tiled);
++        let (depth_width, depth_height, bytes) = match self.surfaces[from].kind {
++            Kind::Depth(bytes) => (self.surfaces[from].width, self.surfaces[from].height, bytes),
++            Kind::Color(_) => unreachable!("a depth buffer, see uncast_plan"),
++        };
++        // the rows of the color image that change, rows of memory turned to rows of the image, which run the other way
++        let (first_row, color_rows) = ((color_height - rows.1) * scale, (rows.1 - rows.0) * scale);
++        let colors = (color_width * scale * color_rows) as u64;
++        // and the rows of the depth image that hold the bytes, whole rows of tiles
++        let depth_at = self.surfaces[from].addr as i64 - self.surfaces[to].addr as i64;
++        let (depth_start, depth_end) = ((moved.0 as i64 - depth_at) as u32, (moved.1 as i64 - depth_at) as u32);
++        let depth_row = self.surfaces[from].row_bytes();
++        let depth_rows = (depth_start / depth_row / 8 * 8, (depth_end.div_ceil(depth_row).div_ceil(8) * 8).min(depth_height));
++        let (depth_first_row, depth_count) = ((depth_height - depth_rows.1) * scale, (depth_rows.1 - depth_rows.0) * scale);
++        let samples = (depth_width * scale * depth_count) as u64;
++        // The words of color, then those of depth, then the stencil, four samples to a word.
++        let (depths_at, stencils_at) = (colors, colors + samples);
++        let words = self.recast_words((colors + samples + samples.div_ceil(4)) * 4)?;
++        self.begin()?;
++        self.end_rendering();
++        self.mark(Work::Copy, false);
++        self.barrier();
++        let image = |aspect: vk::ImageAspectFlags, offset: u64, (width, height): (u32, u32), top: u32| {
++            vk::BufferImageCopy::default()
++                .buffer_offset(offset)
++                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
++                .image_offset(vk::Offset3D { x: 0, y: top as i32, z: 0 })
++                .image_extent(vk::Extent3D { width, height, depth: 1 })
++        };
++        let color = [image(vk::ImageAspectFlags::COLOR, 0, (color_width * scale, color_rows), first_row)];
++        let depth = [
++            image(vk::ImageAspectFlags::DEPTH, depths_at * 4, (depth_width * scale, depth_count), depth_first_row),
++            image(vk::ImageAspectFlags::STENCIL, stencils_at * 4, (depth_width * scale, depth_count), depth_first_row),
++        ];
++        let constants = [
++            color_width as i32,
++            color_height as i32,
++            depth_width as i32,
++            depth_height as i32,
++            scale as i32,
++            bytes as i32,
++            depth_at as i32,
++            moved.0 as i32,
++            moved.1 as i32,
++            linear as i32,
++            0,
++            depths_at as i32,
++            stencils_at as i32,
++            first_row as i32,
++            color_rows as i32,
++            depth_first_row as i32,
++        ];
++        let constants: Vec<u8> = constants.iter().flat_map(|c| c.to_le_bytes()).collect();
++        let info = [vk::DescriptorBufferInfo::default().buffer(words).offset(0).range(vk::WHOLE_SIZE)];
++        let writes = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
++        // SAFETY: recording, outside rendering, from the images in the general layout into a buffer big enough for both,
++        // then the shader over it, then into the color image from the same buffer, a barrier between each
++        unsafe {
++            self.unfenced = true;
++            self.device.cmd_copy_image_to_buffer(self.commands, self.surfaces[to].image.image, vk::ImageLayout::GENERAL, words, &color);
++            self.device.cmd_copy_image_to_buffer(self.commands, self.surfaces[from].image.image, vk::ImageLayout::GENERAL, words, &depth);
++            self.barrier();
++            self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
++            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline_layout, 0, &writes);
++            self.device.cmd_push_constants(self.commands, pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
++            self.unfenced = true;
++            self.device.cmd_dispatch(self.commands, (color_width * scale).div_ceil(8), color_rows.div_ceil(8), 1);
++            self.barrier();
++            self.unfenced = true;
++            self.device.cmd_copy_buffer_to_image(self.commands, words, self.surfaces[to].image.image, vk::ImageLayout::GENERAL, &color);
++        }
++        self.uploads = true;
++        Ok(())
++    }
++
++    /// The pipeline of the shader that makes a color buffer out of a depth buffer, compiled from its source the first time.
++    fn uncast_pipeline(&mut self) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
++        if self.uncast.is_none() {
++            let words = crate::shader::glsl::compile_compute(include_str!("../../shaders/uncast.comp"), "uncast.comp")?;
++            let spirv: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
++            self.uncast = Some(self.compute(&spirv, &[vk::DescriptorType::STORAGE_BUFFER], 16 * 4)?);
++        }
++        let uncast = self.uncast.as_ref().expect("made above");
++        Ok((uncast.layout, uncast.pipeline))
++    }
++
+     /// The pipeline of the shader that makes a depth buffer out of a color buffer, compiled from its source the first time.
+     fn recast_pipeline(&mut self) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+         if self.recast.is_none() {
+             let words = crate::shader::glsl::compile_compute(include_str!("../../shaders/recast.comp"), "recast.comp")?;
+             let spirv: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+-            self.recast = Some(self.compute(&spirv, &[vk::DescriptorType::STORAGE_BUFFER], 13 * 4)?);
++            self.recast = Some(self.compute(&spirv, &[vk::DescriptorType::STORAGE_BUFFER], 14 * 4)?);
+         }
+         let recast = self.recast.as_ref().expect("made above");
+         Ok((recast.layout, recast.pipeline))
+@@ -5371,6 +5617,100 @@ impl Hardware {
+     /// whether the surface a texture is rows of holds all of its rows.
+     pub(crate) fn covers(&self, texture: &DrawnTexture) -> bool {
+         self.texture_source(texture).is_some_and(|(index, row, lead)| lead == 0 && row + texture.height <= self.surfaces[index].height)
++            || self.tile_source(texture).is_some()
++    }
++
++    /// The surface whose drawing an RGBA8 texture is a run of whole tiles of, and the tile it starts at, when the texture is not rows of a surface.
++    /// Fire Emblem Echoes draws a buffer 128 pixels across and then reads 32 by 64 pixels in the middle of it as a texture, for the blur of its scenes.
++    /// The surface must have drawn all of the texture's rows of memory, with nothing else drawn over them since and no fill over them.
++    fn tile_source(&self, texture: &DrawnTexture) -> Option<(usize, u32)> {
++        if texture.format != ColorFormat::Rgba8 || !texture.width.is_multiple_of(8) || !texture.height.is_multiple_of(8) || texture.width == 0 || texture.height == 0 {
++            return None;
++        }
++        let (tile, size) = (64 * 4, texture.width * texture.height * 4);
++        let index = (0..self.surfaces.len()).find(|&i| {
++            let s = &self.surfaces[i];
++            s.kind == Kind::Color(ColorFormat::Rgba8)
++                && s.tiled
++                && !s.twinned
++                && s.stale.is_none()
++                && s.cleared.is_none()
++                && texture.addr >= s.addr
++                && texture.addr as u64 + size as u64 <= s.addr as u64 + s.size() as u64
++                && (texture.addr - s.addr).is_multiple_of(tile)
++                && s.dirty.is_some_and(|(first, last)| s.addr + first * s.row_bytes() <= texture.addr && texture.addr + size <= s.addr + last * s.row_bytes())
++        })?;
++        if (0..self.surfaces.len()).any(|i| i != index && self.surfaces[i].dirty_overlaps(texture.addr, size)) {
++            return None;
++        }
++        Some((index, (texture.addr - self.surfaces[index].addr) / tile))
++    }
++
++    /// Whether a texture without smaller levels is a run of tiles of a surface the GPU drew, which draw then copies on the GPU, see tile_source.
++    pub(crate) fn holds_tiles(&self, texture: &DrawnTexture) -> bool {
++        reshapes() && self.texture_source(texture).is_none() && self.tile_source(texture).is_some()
++    }
++
++    /// The image of a texture copied from the run of tiles of a surface it is, see tile_source, copied again whenever the surface changed.
++    /// Each run of tiles that lies in one row of tiles of both goes over with a blit that turns its rows over, as the texture's rows run top first and the surface's bottom first.
++    fn copy_tiles(&mut self, texture: &DrawnTexture, twin: bool) -> Result<vk::ImageView, String> {
++        self.mark(Work::Copy, false);
++        let (source, first) = self.tile_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
++        let generation = self.surfaces[source].generation;
++        let key = (*texture, 1);
++        let batch = self.batch;
++        if let Some(copy) = self.copies(twin).get_mut(&key) {
++            if copy.surface == source && copy.generation == generation && copy.memory.is_none() && copy.drawn_levels.is_empty() {
++                copy.used = batch;
++                return Ok(copy.image.view);
++            }
++        }
++        if !self.copies(twin).contains_key(&key) {
++            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
++            self.end_rendering();
++            let image = self.image_levels(texture.width * self.scale, texture.height * self.scale, 1, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
++            let copied = Copied { image, base: None, smaller: Vec::new(), native: Vec::new(), drawn_levels: Vec::new(), surface: source, generation, memory: None, used: batch };
++            self.copies(twin).insert(key, copied);
++        }
++        let (view, image) = (self.copies(twin)[&key].image.view, self.copies(twin)[&key].image.image);
++        self.end_rendering();
++        self.barrier();
++        let n = self.scale as i32;
++        let s = &self.surfaces[source];
++        let (across, texture_across, height) = (s.width / 8, texture.width / 8, s.height as i32);
++        let count = texture_across * (texture.height / 8);
++        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
++        let mut regions = Vec::new();
++        let mut at = 0;
++        while at < count {
++            let tile = first + at;
++            let run = (texture_across - at % texture_across).min(across - tile % across).min(count - at);
++            let (row, column) = ((tile / across) as i32, (tile % across) as i32);
++            let (texture_row, texture_column) = ((at / texture_across) as i32, (at % texture_across) as i32);
++            let width = run as i32 * 8 * n;
++            // the source's rows of memory turned to rows of its image, from the bottom of the tiles up, so the blit turns them over
++            let (bottom, top) = ((height - 8 * row) * n, (height - 8 * row - 8) * n);
++            let src = [vk::Offset3D { x: column * 8 * n, y: bottom, z: 0 }, vk::Offset3D { x: column * 8 * n + width, y: top, z: 1 }];
++            let dst = [vk::Offset3D { x: texture_column * 8 * n, y: texture_row * 8 * n, z: 0 }, vk::Offset3D { x: texture_column * 8 * n + width, y: (texture_row * 8 + 8) * n, z: 1 }];
++            regions.push(vk::ImageBlit::default().src_subresource(layers).src_offsets(src).dst_subresource(layers).dst_offsets(dst));
++            at += run;
++        }
++        let from = match &s.twin {
++            Some(twin_image) if twin && s.twinned => twin_image.image,
++            _ => s.image.image,
++        };
++        // SAFETY: recording, outside rendering, between two color images in the general layout made for transfers, the regions inside both
++        unsafe {
++            self.unfenced = true;
++            self.device.cmd_blit_image(self.commands, from, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &regions, vk::Filter::NEAREST);
++        }
++        self.uploads = true;
++        if let Some(copy) = self.copies(twin).get_mut(&key) {
++            copy.surface = source;
++            copy.generation = generation;
++            copy.used = batch;
++        }
++        Ok(view)
+     }
+ 
+     /// The surface and the row that a smaller level of a texture is drawn in, when the GPU holds it whole.
+@@ -5480,6 +5820,9 @@ impl Hardware {
+     /// surface's last row has the rows past it as memory holds them. a twin
+     /// one is copied from the surface's twin, when it has one.
+     fn copy_texture(&mut self, texture: &DrawnTexture, bound: &BoundTexture, twin: bool) -> Result<vk::ImageView, String> {
++        if bound.levels <= 1 && self.holds_tiles(texture) {
++            return self.copy_tiles(texture, twin);
++        }
+         self.mark(Work::Copy, false);
+         let (source, row, lead) = self.texture_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
+         let twin = twin && self.surfaces[source].twinned;
+@@ -6886,7 +7229,7 @@ impl Drop for Hardware {
+                 self.device.destroy_buffer(buffer.buffer, None);
+                 self.device.free_memory(buffer.memory, None);
+             }
+-            for compute in [&self.transfer, &self.depth, &self.upright, &self.upright_image, &self.recast].into_iter().flatten() {
++            for compute in [&self.transfer, &self.depth, &self.upright, &self.upright_image, &self.recast, &self.uncast].into_iter().flatten() {
+                 self.device.destroy_pipeline(compute.pipeline, None);
+                 self.device.destroy_pipeline_layout(compute.layout, None);
+                 self.device.destroy_descriptor_set_layout(compute.set_layout, None);
+diff --git a/crates/zakuro-gpu/src/shader/glsl.rs b/crates/zakuro-gpu/src/shader/glsl.rs
+index 46debfb..08fe5af 100644
+--- a/crates/zakuro-gpu/src/shader/glsl.rs
++++ b/crates/zakuro-gpu/src/shader/glsl.rs
+@@ -878,12 +878,13 @@ const EPILOGUE: &str = r#"    if (position.w > 1e-5) {
+ mod tests {
+     use super::*;
+ 
+-    /// The compute shader that makes a depth buffer out of a color buffer compiles, as it does when the renderer starts.
++    /// The compute shaders that make a depth buffer out of a color buffer and the other way compile, as they do when the renderer needs them.
+     #[test]
+-    fn the_recast_shader_compiles() {
+-        let source = include_str!("../../shaders/recast.comp");
+-        if let Err(error) = compile_compute(source, "recast.comp") {
+-            panic!("{error}");
++    fn the_recast_shaders_compile() {
++        for (source, name) in [(include_str!("../../shaders/recast.comp"), "recast.comp"), (include_str!("../../shaders/uncast.comp"), "uncast.comp")] {
++            if let Err(error) = compile_compute(source, name) {
++                panic!("{error}");
++            }
+         }
+     }
+ 

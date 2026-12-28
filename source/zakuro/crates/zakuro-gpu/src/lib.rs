@@ -468,7 +468,7 @@ impl Gpu {
             }
         }
         // four bytes a pixel covers every format either side uses
-        self.sync_memory(memory, input_base, input_width * input_height * 4);
+        self.sync_memory_read(memory, input_base, input_width * input_height * 4);
         self.sync_memory(memory, output_base, output_width * output_height * 4);
         if copy_width == 0 || copy_height == 0 {
             return;
@@ -604,7 +604,7 @@ impl Gpu {
             }
         }
 
-        self.sync_memory(memory, input, span(input_width, input_skip));
+        self.sync_memory_read(memory, input, span(input_width, input_skip));
         self.sync_memory(memory, output, span(output_width, output_skip));
 
         log::debug!(
@@ -732,6 +732,27 @@ impl Gpu {
         }
         #[cfg(not(feature = "vulkan"))]
         let _ = on;
+    }
+
+    /// Has the CPU's reads of what the GPU of the host drew take what it drew a frame before, rather than wait for the GPU, or wait as on the console.
+    /// Games that read their frames back for effects then run without stalling on the GPU, and the effects lag a frame behind.
+    /// Only the GPU of the host keeps what it draws apart from memory, so this does nothing in software.
+    pub fn set_late_reads(&mut self, on: bool) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_late_reads(on);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = on;
+    }
+
+    /// Whether the CPU's reads take what the GPU drew a frame before, see set_late_reads.
+    pub fn late_reads(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_ref() {
+            return hardware.late_reads();
+        }
+        false
     }
 
     /// Whether the bloom is drawn, see set_bloom.
@@ -947,6 +968,18 @@ impl Gpu {
         #[cfg(not(feature = "vulkan"))]
         let _ = screen;
         None
+    }
+
+    /// The same as sync_memory for something that only reads the range, which can read what the GPU drew a frame before, see set_late_reads.
+    pub fn sync_memory_read<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.sync_read(memory, addr, len) {
+                log::error!("the GPU could not write back a buffer, {error}");
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = (memory, addr, len);
     }
 
     /// makes guest memory right over a range something other than a draw

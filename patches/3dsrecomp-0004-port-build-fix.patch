@@ -1,0 +1,13 @@
+diff --git a/src/main.rs b/src/main.rs
+index 366def0..b891f96 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -171,7 +171,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
+         true
+     };
+     let archived = compile::check(None)
+-        .and_then(|compiler| compile::objects(&compiler, code, &generated.sources, &progress, false))
++        .and_then(|compiler| compile::objects(&compiler, code, &generated.sources, &progress, &|| false, false))
+         .and_then(|objects| compile::archive(&objects, &code.join("librecomp.a")));
+     if let Err(error) = archived {
+         eprintln!("{error}");

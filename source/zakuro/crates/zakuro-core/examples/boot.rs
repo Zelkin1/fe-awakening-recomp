@@ -57,6 +57,8 @@ fn main() {
         bloom: std::env::var("ZAKURO_BLOOM").map_or(true, |v| v != "0"),
         // ZAKURO_ANISOTROPY=16 filters textures seen at an angle with up to 16 samples.
         anisotropy: std::env::var("ZAKURO_ANISOTROPY").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+        // ZAKURO_LATE_READS=1 has the CPU read what the GPU drew a frame late, without waiting for the GPU.
+        late_reads: std::env::var("ZAKURO_LATE_READS").is_ok_and(|v| v != "0"),
         skip_idle_loops: std::env::var("ZAKURO_IDLE").map_or(true, |v| v != "0"),
         // ZAKURO_3D=0.5 is where the 3D slider is, the right eye's picture
         // saved with the screens when the game draws one
@@ -226,8 +228,42 @@ fn main() {
     // ZAKURO_RESOLUTION_AT=frame:scale changes the resolution at that frame
     // and prints how long it took.
     let resolution_at = frame_and_value("ZAKURO_RESOLUTION_AT", |scale| scale.parse::<u32>().ok());
+    // ZAKURO_REPORT_EVERY=600 prints every 600 frames how long they took,
+    // what the console and its GPU did in them, and with ZAKURO_PROFILE the
+    // hottest code since the report before
+    let report_every: Option<u64> = std::env::var("ZAKURO_REPORT_EVERY").ok().and_then(|f| f.parse().ok()).filter(|&every| every > 0);
+    let counts = |system: &zakuro_core::System| {
+        (system.gpu.draw_calls, system.gpu.busy, system.interpreted_instructions, system.recompiled_instructions, system.pictures().from_game)
+    };
+    let mut reported = (std::time::Instant::now(), counts(&system));
     let mut frame = first;
     while frame < frames {
+        if let Some(every) = report_every.filter(|every| frame > first && (frame - first).is_multiple_of(*every)) {
+            let (then, (draws, busy, interpreted, recompiled, pictures)) = reported;
+            let now = counts(&system);
+            let seconds = then.elapsed().as_secs_f64();
+            let instructions = (now.2 + now.3 - interpreted - recompiled).max(1);
+            println!(
+                "report frame {frame}: {:.1} console frames a second, {:.1} pictures a second from the game, {} draws a frame, GPU busy {:.0}% of the time, {:.0} million instructions a second, {:.2}% interpreted",
+                every as f64 / seconds,
+                (now.4 - pictures) as f64 / seconds,
+                (now.0 - draws) / every,
+                (now.1 - busy).as_secs_f64() * 100.0 / seconds,
+                instructions as f64 / seconds / 1e6,
+                (now.2 - interpreted) as f64 * 100.0 / instructions as f64,
+            );
+            if system.profile.is_some() {
+                let threads = system.profiled_threads();
+                let total = threads.iter().map(|(_, hits)| hits).sum::<u64>().max(1);
+                let shares: Vec<String> = threads.iter().take(6).map(|(thread, hits)| format!("{thread} {:.0}%", *hits as f64 * 100.0 / total as f64)).collect();
+                println!("  threads {}", shares.join(", "));
+                for (thread, pc, hits) in system.hot_spots(8) {
+                    println!("  hot {thread:<8} 0x{pc:08X} {:.1}%", hits as f64 * 100.0 / total as f64);
+                }
+                system.enable_profiler();
+            }
+            reported = (std::time::Instant::now(), now);
+        }
         if let Some((_, scale)) = resolution_at.filter(|(at, _)| *at == frame) {
             let started = std::time::Instant::now();
             let now = system.set_resolution(scale);

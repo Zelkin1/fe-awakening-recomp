@@ -200,12 +200,12 @@ impl Dlc {
     fn check_readable(data: &[u8], offset: u64) -> Result<(), FsError> {
         let ncch_data = data.get(offset as usize..).ok_or(FsError::Truncated { offset: offset as usize, len: data.len() })?;
         let ncch = NcchHeader::parse(ncch_data)?;
-        if !ncch.is_decrypted() && ncch.crypto_method() != 0 {
+        if !ncch.readable(ncch_data) {
             return Err(FsError::Encrypted(ncch.crypto_method()));
         }
         if ncch.has_romfs() {
             // A RomFS that fails to parse in an NCCH that is not flagged as decrypted is reported as encrypted.
-            RomFs::parse(data, offset + ncch.romfs_offset).map_err(|error| match ncch.is_decrypted() {
+            RomFs::parse(data, offset + ncch.romfs_offset).map_err(|error| match ncch.is_decrypted() || ncch.contents_in_the_clear(ncch_data) {
                 true => FsError::UnreadableRomFs(error.to_string()),
                 false => FsError::Encrypted(ncch.crypto_method()),
             })?;
@@ -223,8 +223,9 @@ impl Dlc {
     pub fn romfs(&self, index: u16) -> Option<(u64, u64)> {
         let offset = self.contents.iter().find(|content| content.index == index)?.offset?;
         let data = self.image.data();
-        let ncch = NcchHeader::parse(data.get(offset as usize..)?).ok()?;
-        if !ncch.has_romfs() || (!ncch.is_decrypted() && ncch.crypto_method() != 0) {
+        let ncch_data = data.get(offset as usize..)?;
+        let ncch = NcchHeader::parse(ncch_data).ok()?;
+        if !ncch.has_romfs() || !ncch.readable(ncch_data) {
             return None;
         }
         let romfs = RomFs::parse(data, offset + ncch.romfs_offset).ok()?;
@@ -263,8 +264,11 @@ impl Title {
         let ncch_data = data.get(ncch_offset as usize..).ok_or(FsError::NoExecutablePartition)?;
         let ncch = NcchHeader::parse(ncch_data)?;
 
-        if !ncch.is_decrypted() && ncch.crypto_method() != 0 {
+        if !ncch.readable(ncch_data) {
             return Err(FsError::Encrypted(ncch.crypto_method()));
+        }
+        if !ncch.is_decrypted() && ncch.crypto_method() != 0 {
+            log::warn!("the NCCH is flagged as encrypted (crypto method 0x{:02X}), but its contents read in the clear, so it is read as a decrypted dump", ncch.crypto_method());
         }
 
         let exheader_raw = &ncch_data[NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE];
@@ -459,6 +463,28 @@ mod addon_tests {
         content[romfs..romfs + 4].copy_from_slice(&[0x12, 0xA5, 0x24, 0x25]);
         std::fs::write(&path, cia(DLC, 1, &[(0, Some(&content))])).unwrap();
         assert!(matches!(Dlc::load(&path), Err(FsError::Encrypted(0))));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A game that a decrypter put in the clear but left flagged as encrypted is read, and one still encrypted is refused.
+    #[test]
+    fn a_game_in_the_clear_but_flagged_as_encrypted_is_read() {
+        let mut game = ncch(GAME, Some(&[1; 8]), &[("a.bin", b"game")]);
+        // Offset 0x18B holds the crypto method, 0x18F the flags of the content, which lose their NoCrypto bit.
+        game[0x18B] = 1;
+        game[0x18F] = 0;
+        // The ExeFS spans its header and the code, as in a real dump.
+        game[0x1A4..0x1A8].copy_from_slice(&2u32.to_le_bytes());
+        let path = write("flagged", "game.cxi", &game);
+        let title = Title::load(&path).unwrap();
+        assert_eq!(title.ncch.program_id, GAME);
+        assert!(title.romfs.is_some());
+        // The title keeps the file mapped, which Windows does not let be written.
+        drop(title);
+        // An encrypted ExeFS header names no files in ASCII.
+        game[0x600..0x608].copy_from_slice(&[0x9C, 0x31, 0xE7, 0x05, 0x6A, 0xD2, 0x18, 0xB4]);
+        std::fs::write(&path, &game).unwrap();
+        assert!(matches!(Title::load(&path), Err(FsError::Encrypted(1))));
         std::fs::remove_file(path).unwrap();
     }
 }

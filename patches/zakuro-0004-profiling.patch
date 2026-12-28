@@ -1,0 +1,188 @@
+diff --git a/crates/zakuro-core/examples/boot.rs b/crates/zakuro-core/examples/boot.rs
+index d6fab9e..dc67809 100644
+--- a/crates/zakuro-core/examples/boot.rs
++++ b/crates/zakuro-core/examples/boot.rs
+@@ -226,8 +226,42 @@ fn main() {
+     // ZAKURO_RESOLUTION_AT=frame:scale changes the resolution at that frame
+     // and prints how long it took.
+     let resolution_at = frame_and_value("ZAKURO_RESOLUTION_AT", |scale| scale.parse::<u32>().ok());
++    // ZAKURO_REPORT_EVERY=600 prints every 600 frames how long they took,
++    // what the console and its GPU did in them, and with ZAKURO_PROFILE the
++    // hottest code since the report before
++    let report_every: Option<u64> = std::env::var("ZAKURO_REPORT_EVERY").ok().and_then(|f| f.parse().ok()).filter(|&every| every > 0);
++    let counts = |system: &zakuro_core::System| {
++        (system.gpu.draw_calls, system.gpu.busy, system.interpreted_instructions, system.recompiled_instructions, system.pictures().from_game)
++    };
++    let mut reported = (std::time::Instant::now(), counts(&system));
+     let mut frame = first;
+     while frame < frames {
++        if let Some(every) = report_every.filter(|every| frame > first && (frame - first).is_multiple_of(*every)) {
++            let (then, (draws, busy, interpreted, recompiled, pictures)) = reported;
++            let now = counts(&system);
++            let seconds = then.elapsed().as_secs_f64();
++            let instructions = (now.2 + now.3 - interpreted - recompiled).max(1);
++            println!(
++                "report frame {frame}: {:.1} console frames a second, {:.1} pictures a second from the game, {} draws a frame, GPU busy {:.0}% of the time, {:.0} million instructions a second, {:.2}% interpreted",
++                every as f64 / seconds,
++                (now.4 - pictures) as f64 / seconds,
++                (now.0 - draws) / every,
++                (now.1 - busy).as_secs_f64() * 100.0 / seconds,
++                instructions as f64 / seconds / 1e6,
++                (now.2 - interpreted) as f64 * 100.0 / instructions as f64,
++            );
++            if system.profile.is_some() {
++                let threads = system.profiled_threads();
++                let total = threads.iter().map(|(_, hits)| hits).sum::<u64>().max(1);
++                let shares: Vec<String> = threads.iter().take(6).map(|(thread, hits)| format!("{thread} {:.0}%", *hits as f64 * 100.0 / total as f64)).collect();
++                println!("  threads {}", shares.join(", "));
++                for (thread, pc, hits) in system.hot_spots(8) {
++                    println!("  hot {thread:<8} 0x{pc:08X} {:.1}%", hits as f64 * 100.0 / total as f64);
++                }
++                system.enable_profiler();
++            }
++            reported = (std::time::Instant::now(), now);
++        }
+         if let Some((_, scale)) = resolution_at.filter(|(at, _)| *at == frame) {
+             let started = std::time::Instant::now();
+             let now = system.set_resolution(scale);
+diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
+index bef54af..9175287 100644
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -264,6 +264,8 @@ pub struct System {
+     pub profile: Option<BTreeMap<(ThreadId, u32), u64>>,
+     /// steps since the profiler last looked.
+     profile_skip: u32,
++    /// the thread and the place of the step the profiler last looked at, and the instructions run before it, which the step's instructions weigh once it is over.
++    profile_pending: Option<(ThreadId, u32, u64)>,
+ 
+     /// loops that change nothing, which the interpreter skips past.
+     pub idle: idle::IdleLoops,
+@@ -351,6 +353,7 @@ impl System {
+             next_preempt: PREEMPT_INTERVAL,
+             profile: None,
+             profile_skip: 0,
++            profile_pending: None,
+             idle,
+             recompiled: None,
+             hints: None,
+@@ -710,18 +713,24 @@ impl System {
+     }
+ 
+     fn sample(&mut self) {
++        // a step of the interpreter runs one instruction and a step of the
++        // recompiled code runs many, so a sample weighs the instructions its
++        // step ran, counted once the next step starts, and the profile tells
++        // where the instructions go rather than where the steps go
++        let ran = self.interpreted_instructions + self.recompiled_instructions;
++        if let Some((id, pc, before)) = self.profile_pending.take() {
++            if let Some(profile) = &mut self.profile {
++                *profile.entry((id, pc)).or_insert(0) += ran.saturating_sub(before).max(1);
++            }
++        }
+         // one step in so many, a prime so it does not beat in step with a
+         // loop, keeps a profile from slowing the run down
+         self.profile_skip = self.profile_skip.wrapping_add(1);
+         if !self.profile_skip.is_multiple_of(61) {
+             return;
+         }
+-        let Some(id) = self.kernel.current_thread else {
+-            return;
+-        };
+-        let pc = self.cpu.regs[15];
+-        if let Some(profile) = &mut self.profile {
+-            *profile.entry((id, pc)).or_insert(0) += 1;
++        if let Some(id) = self.kernel.current_thread {
++            self.profile_pending = Some((id, self.cpu.regs[15], ran));
+         }
+     }
+ 
+diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
+index bb8fe0b..00d3dd8 100644
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -390,6 +390,32 @@ struct Running {
+     fps: f32,
+     /// The pictures per second that come from the game and the pictures per second that are interpolated.
+     shown: (f32, f32),
++    /// When the profile last went to the log, with --profile.
++    profile_logged: Instant,
++    /// The counts of the system at the last report of the profile, which the next report counts from.
++    profile_counts: ProfileCounts,
++}
++
++/// What the system had done at one report of the profile.
++#[derive(Clone, Copy, Default)]
++struct ProfileCounts {
++    frames: u64,
++    draws: u64,
++    interpreted: u64,
++    recompiled: u64,
++    gpu_busy: Duration,
++}
++
++impl ProfileCounts {
++    fn of(system: &System) -> ProfileCounts {
++        ProfileCounts {
++            frames: system.frames,
++            draws: system.gpu.draw_calls,
++            interpreted: system.interpreted_instructions,
++            recompiled: system.recompiled_instructions,
++            gpu_busy: system.gpu.busy,
++        }
++    }
+ }
+ 
+ impl Running {
+@@ -406,6 +432,8 @@ impl Running {
+             counting_since: Instant::now(),
+             fps: 0.0,
+             shown: (0.0, 0.0),
++            profile_logged: Instant::now(),
++            profile_counts: ProfileCounts::default(),
+         }
+     }
+ 
+@@ -422,6 +450,42 @@ impl Running {
+             self.frames = 0;
+             self.counting_since = Instant::now();
+         }
++        self.log_profile();
++    }
++
++    /// With --profile, writes to the log every ten seconds how fast the game ran, what the system did, the threads it ran and its hottest code.
++    /// The samples start again after each report, so that each report tells the part of the game played since the one before.
++    fn log_profile(&mut self) {
++        const EVERY: Duration = Duration::from_secs(10);
++        if self.system.profile.is_none() || self.profile_logged.elapsed() < EVERY {
++            return;
++        }
++        let seconds = self.profile_logged.elapsed().as_secs_f64();
++        self.profile_logged = Instant::now();
++        let (now, then) = (ProfileCounts::of(&self.system), self.profile_counts);
++        self.profile_counts = now;
++        let frames = now.frames - then.frames;
++        let pictures = self.system.pictures().from_game;
++        log::info!("profile: {:.1} fps, {:.1} pictures a second from the game, {}", self.fps, self.shown.0, self.system.status_line());
++        log::info!(
++            "profile: in {seconds:.1}s, {frames} console frames ({:.1} a second), {} draws ({} a console frame), {:.0} million instructions ({:.2}% interpreted), the GPU busy {:.1}s, {} pictures from the game in all",
++            frames as f64 / seconds,
++            now.draws - then.draws,
++            (now.draws - then.draws) / frames.max(1),
++            (now.interpreted + now.recompiled - then.interpreted - then.recompiled) as f64 / 1e6,
++            (now.interpreted - then.interpreted) as f64 * 100.0 / (now.interpreted + now.recompiled - then.interpreted - then.recompiled).max(1) as f64,
++            (now.gpu_busy - then.gpu_busy).as_secs_f64(),
++            pictures,
++        );
++        let threads = self.system.profiled_threads();
++        let samples = threads.iter().map(|(_, hits)| hits).sum::<u64>().max(1);
++        let share = |hits: u64| hits as f64 * 100.0 / samples as f64;
++        let threads: Vec<String> = threads.iter().map(|(thread, hits)| format!("{thread} {:.0}%", share(*hits))).collect();
++        log::info!("profile: threads {}", threads.join(", "));
++        for (thread, pc, hits) in self.system.hot_spots(12) {
++            log::info!("profile:   hot {thread:<8} 0x{pc:08X} {:.1}%", share(hits));
++        }
++        self.system.enable_profiler();
+     }
+ }
+ 

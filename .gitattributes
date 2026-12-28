@@ -1,0 +1,3 @@
+# Patches keep their line endings as they are on every system. A patch
+# turned to CRLF on checkout no longer applies, and its binary parts break.
+*.patch -text
